@@ -32,9 +32,9 @@ final class StudioTests: XCTestCase {
         project.mix.trimStart = 0.025
         project.mix.trimEnd = 0.1
         project.mix.offset = 0.06
-        let bars = await StudioExport.waveform(url)
-        XCTAssertEqual(bars.count, 100)
-        XCTAssertGreaterThan(bars.max() ?? 0, 0.1)
+        let bars = try await StudioExport.timeline(project)
+        XCTAssertEqual(bars.count, 360)
+        XCTAssertGreaterThan(bars.max() ?? 0, 0.05)
 
         for compressed in [false, true] {
             let rendered = try await StudioExport.render(project, compressed: compressed)
@@ -49,6 +49,133 @@ final class StudioTests: XCTestCase {
             XCTAssertGreaterThan(peak, 0.01)
             XCTAssertLessThan(peak, 1)
         }
+    }
+
+    func testProjectsMigrateAndDuplicateAllTakes() async throws {
+        let projectID = UUID()
+        let oldJSON: [String: Any] = [
+            "id": projectID.uuidString, "title": "Original", "videoName": "Video.mov",
+            "duration": 120, "updated": 0, "takeName": "Vocal.caf", "takeOffset": 0.15,
+            "mix": ["preset": "Super Studio", "intensity": 0.6, "space": 0.9, "instrumental": 0.75,
+                    "vocal": 0.8, "monitor": 0.5, "offset": 0, "trimStart": 0, "trimEnd": 0]
+        ]
+        let data = try JSONSerialization.data(withJSONObject: oldJSON)
+        var project = try JSONDecoder().decode(SongProject.self, from: data)
+        XCTAssertEqual(project.mix.console, ConsoleMix())
+        XCTAssertEqual(project.playhead, 0)
+        project.playhead = 39.25
+        project.mix.console.instrumentalRoom = RoomSettings(preset: .hall, intensity: 0.4, space: 0.8)
+        project.mix.console.vocalsMute = true
+        let fm = FileManager.default
+        try fm.createDirectory(at: project.folder, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: project.folder) }
+        let bytes = Data("fixture".utf8)
+        for url in [project.video, project.instrumental, project.thumbnail, try XCTUnwrap(project.take)] {
+            try bytes.write(to: url)
+        }
+        try ProjectStore.save(project)
+        try ProjectStore.rename(project, to: "Nuit / Étoiles")
+        let reopened = try XCTUnwrap(ProjectStore.list().first { $0.id == project.id })
+        XCTAssertEqual(reopened.title, "Nuit / Étoiles")
+        XCTAssertEqual(reopened.exportName, "Nuit – Étoiles")
+        XCTAssertEqual(reopened.playhead, 39.25)
+        XCTAssertEqual(reopened.mix.console, project.mix.console)
+        let copy = try await ProjectStore.duplicate(reopened)
+        defer { try? fm.removeItem(at: copy.folder) }
+        XCTAssertNotEqual(copy.id, reopened.id)
+        XCTAssertEqual(copy.takeOffset, reopened.takeOffset)
+        XCTAssertEqual(try Data(contentsOf: try XCTUnwrap(copy.take)), bytes)
+        XCTAssertEqual(try Data(contentsOf: copy.thumbnail), bytes)
+        try ProjectStore.delete(copy)
+        XCTAssertTrue(fm.fileExists(atPath: project.folder.path))
+    }
+
+    func testRecordingClockAndSoloDoNotAffectMonitoring() throws {
+        let hostTime = AVAudioTime.hostTime(forSeconds: 100)
+        let clock = StudioClock(origin: hostTime, position: 40)
+        XCTAssertEqual(clock.alignment(of: AVAudioTime.hostTime(forSeconds: 99.8)), 39.8, accuracy: 0.0001)
+        XCTAssertEqual(clock.position(at: AVAudioTime.hostTime(forSeconds: 99.8)), 40, accuracy: 0.0001)
+        XCTAssertEqual(clock.position(at: clock.hostTime(after: 2)), 42, accuracy: 0.0001)
+
+        var console = ConsoleMix()
+        console.instrumentalSolo = true
+        XCTAssertEqual(console.vocalGain, 0)
+        XCTAssertEqual(console.instrumentalGain, 1)
+        console.instrumentalMute = true
+        XCTAssertEqual(console.instrumentalGain, 0)
+        var route = RouteReport()
+        XCTAssertEqual(MonitorGate.gain(requested: true, route: route, level: 0.45), 0)
+        route.headphones = true
+        XCTAssertEqual(MonitorGate.gain(requested: true, route: route, level: 0.45), 0.45)
+
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString))
+        var preference = MonitoringPreferences()
+        preference.microphone = .airPods
+        preference.bluetooth = .highQuality
+        preference.enabled = true
+        preference.antiClipping = true
+        preference.save(to: defaults)
+        XCTAssertEqual(MonitoringPreferences.load(from: defaults), preference)
+    }
+
+    func testNativeRateMonitorPathMixesWithInstrumentalAndKeepsRawTake() throws {
+        let engine = AVAudioEngine()
+        let mic = AVAudioPlayerNode()
+        let music = AVAudioPlayerNode()
+        engine.attach(mic)
+        engine.attach(music)
+        let mono = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1))
+        let stereo = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2))
+        let mixer = engine.mainMixerNode
+        let path = try LiveVocalPath(engine: engine, source: mic, inputFormat: mono, destination: mixer, bus: 0)
+        engine.connect(music, to: mixer, fromBus: 0, toBus: 1, format: stereo)
+        try engine.enableManualRenderingMode(.offline, format: stereo, maximumFrameCount: 4096)
+        var mix = Mix()
+        mix.preset = .original
+        path.apply(mix, level: 0.6, protect: true)
+
+        let micPCM = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: 6144))
+        let musicPCM = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: stereo, frameCapacity: 12288))
+        micPCM.frameLength = 6144
+        musicPCM.frameLength = 12288
+        for n in 0..<6144 { micPCM.floatChannelData![0][n] = 0.28 * Float(sin(Double(n) * 2 * .pi / 48)) }
+        for n in 0..<12288 {
+            let frame = 0.18 * Float(sin(Double(n) * 2 * .pi / 48))
+            musicPCM.floatChannelData![0][n] = frame
+            musicPCM.floatChannelData![1][n] = frame
+        }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".caf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let capture = try Capture(url: url, format: mono)
+        capture.receive(micPCM, at: AVAudioTime(hostTime: AVAudioTime.hostTime(forSeconds: 80)))
+
+        mic.scheduleBuffer(micPCM)
+        music.scheduleBuffer(musicPCM)
+        try engine.start()
+        defer { engine.stop() }
+        mic.play()
+        music.play()
+        let output = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: stereo, frameCapacity: 4096))
+        for _ in 0..<2 { XCTAssertEqual(try engine.renderOffline(4096, to: output), .success) }
+        let samples = try XCTUnwrap(output.floatChannelData).pointee
+        func component(_ frequency: Double) -> Double {
+            let count = Int(output.frameLength)
+            var re = 0.0, im = 0.0
+            for i in 0..<count {
+                let phase = Double(i) * 2 * .pi * frequency / 48_000
+                re += Double(samples[i]) * cos(phase)
+                im += Double(samples[i]) * sin(phase)
+            }
+            return hypot(re, im) * 2 / Double(count)
+        }
+        XCTAssertGreaterThan(component(500), 0.03)
+        XCTAssertGreaterThan(component(1000), 0.03)
+        XCTAssertEqual(try capture.finish(), AVAudioTime.hostTime(forSeconds: 80))
+        let raw = try AVAudioFile(forReading: url)
+        let copy = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: raw.processingFormat, frameCapacity: 6144))
+        try raw.read(into: copy)
+        XCTAssertEqual(copy.frameLength, micPCM.frameLength)
+        XCTAssertEqual(copy.floatChannelData![0][12], micPCM.floatChannelData![0][12], accuracy: 0.000001)
     }
 
     private func tone(at url: URL, compressed: Bool, sampleRate: Double, channels: AVAudioChannelCount) throws {

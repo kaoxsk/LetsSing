@@ -1,14 +1,14 @@
 import AVFoundation
 import Foundation
 
-enum BluetoothMode: String, CaseIterable, Identifiable {
+enum BluetoothMode: String, CaseIterable, Identifiable, Codable {
     case automatic = "Automatic"
     case standard = "Standard Bluetooth"
     case highQuality = "High Quality Recording (Experimental)"
     var id: String { rawValue }
 }
 
-enum Microphone: String, CaseIterable, Identifiable {
+enum Microphone: String, CaseIterable, Identifiable, Codable {
     case automatic = "Automatic"
     case airPods = "AirPods microphone"
     case iPhone = "iPhone microphone"
@@ -131,5 +131,36 @@ enum AudioRouting {
         result.issue = [result.issue, inputIssue].compactMap { $0 }.joined(separator: " ")
         if result.issue?.isEmpty == true { result.issue = nil }
         return result
+    }
+}
+
+struct MonitoringPreferences: Codable, Equatable {
+    var microphone: Microphone = .automatic
+    var inputID: String?
+    var bluetooth: BluetoothMode = .automatic
+    var enabled = false
+    var volume: Float = 0.35
+    var protection: Bool?
+    var antiClipping: Bool {
+        get { protection ?? false }
+        set { protection = newValue }
+    }
+
+    private static let key = "studio.monitoring.preferences"
+
+    static func load(from defaults: UserDefaults = .standard) -> Self {
+        guard let data = defaults.data(forKey: key),
+              let saved = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
+        return saved
+    }
+
+    func save(to defaults: UserDefaults = .standard) {
+        if let data = try? JSONEncoder().encode(self) { defaults.set(data, forKey: Self.key) }
+    }
+}
+
+struct MonitorGate {
+    static func gain(requested: Bool, route: RouteReport, level: Float) -> Float {
+        requested && route.headphones ? min(max(0, level), 0.8) : 0
     }
 }

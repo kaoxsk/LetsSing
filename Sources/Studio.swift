@@ -3,46 +3,70 @@ import Combine
 import Darwin
 import Foundation
 
+struct StudioClock {
+    let origin: UInt64
+    let position: Double
+
+    var videoTime: CMTime { CMTime(seconds: position, preferredTimescale: 60_000) }
+    var hostTime: CMTime {
+        CMTime(seconds: AVAudioTime.seconds(forHostTime: origin), preferredTimescale: 1_000_000_000)
+    }
+
+    func position(at time: UInt64) -> Double { position + max(0, alignment(of: time) - position) }
+    func alignment(of time: UInt64) -> Double {
+        position + AVAudioTime.seconds(forHostTime: time) - AVAudioTime.seconds(forHostTime: origin)
+    }
+    func hostTime(after offset: Double) -> UInt64 { origin + AVAudioTime.hostTime(forSeconds: offset) }
+}
+
 @MainActor
 final class Studio: ObservableObject {
     @Published var project: SongProject
-    @Published var position = 0.0
-    @Published var mode: Mode = .idle
-    @Published var monitoring = false { didSet { applyMix() } }
-    @Published var microphone: Microphone = .automatic
-    @Published var preferredInputID: String?
-    @Published var bluetooth: BluetoothMode = .automatic
-    @Published var report = RouteReport()
-    @Published var inputs: [AVAudioSessionPortDescription] = []
-    @Published var routeNote: String?
+    @Published private(set) var position: Double
+    @Published private(set) var mode: Mode = .paused
+    @Published var monitoring = MonitoringPreferences.load() { didSet { monitoring.save(); applyMix() } }
+    @Published private(set) var report = RouteReport()
+    @Published private(set) var inputs: [AVAudioSessionPortDescription] = []
+    @Published private(set) var routeNote: String?
     @Published var error: String?
-    @Published var waveform: [Float] = []
-    @Published var takeDuration = 0.0
-    @Published var preparing = false
+    @Published private(set) var waveform: [Float] = []
+    @Published private(set) var waveformUpdating = false
+    @Published private(set) var takeDuration = 0.0
+    @Published private(set) var preparing = false
+    @Published private(set) var outputLevel = Float(-60)
+    @Published private(set) var monitorActive = false
     @Published var shareURL: URL?
-    @Published var exporting = false
+    @Published private(set) var exporting = false
 
-    enum Mode: Equatable { case idle, instrumental, recording, review }
+    enum Mode: Equatable { case paused, playing, recording }
 
     let video: AVPlayer
     private let session = AVAudioSession.sharedInstance()
+    private let outputMeter = LevelMeter()
     private var graph: PerformanceGraph?
     private var capture: Capture?
     private var musicFile: AVAudioFile?
     private var takeFile: AVAudioFile?
-    private var startHostTime: UInt64 = 0
-    private var startPosition = 0.0
+    private var clock: StudioClock?
     private var endPosition = 0.0
     private var observers: [any NSObjectProtocol] = []
     private var timer: Timer?
+    private var waveformJob: Task<Void, Never>?
+    private var saveJob: Task<Void, Never>?
     private var isOpen = false
     private var microphoneGranted = false
+    private var primed = false
+    private var resumeAfterScrub: Bool?
+    private var graphPorts: [String] = []
+    private var graphRate = 0.0
 
     init(project: SongProject) {
         self.project = project
+        position = project.playhead
         video = AVPlayer(url: project.video)
         video.isMuted = true
         video.automaticallyWaitsToMinimizeStalling = false
+        updateTakeDuration()
     }
 
     var playbackDuration: Double {
@@ -50,25 +74,23 @@ final class Studio: ObservableObject {
             (project.takeOffset ?? 0) + project.mix.offset + takeDuration - project.mix.trimEnd)
     }
 
+    var activeBluetooth: String {
+        if report.qualityEnabled == true { return "High Quality Recording · " + report.bluetoothProfile }
+        if !report.bluetoothProfile.isEmpty { return report.bluetoothProfile }
+        return "No Bluetooth profile reported"
+    }
+
+    var diagnosticsRates: (input: Double?, output: Double?) {
+        guard let graph else { return (nil, nil) }
+        return (graph.livePath?.format.sampleRate, graph.engine.outputNode.inputFormat(forBus: 0).sampleRate)
+    }
+
     func open() async {
         guard !isOpen else { return }
         isOpen = true
         observeAudio()
-        await loadWaveform()
-        guard isOpen else { return }
-        await prepare()
-    }
-
-    func close() {
-        isOpen = false
-        stop()
-        for observer in observers { NotificationCenter.default.removeObserver(observer) }
-        observers.removeAll()
-        try? session.setActive(false, options: .notifyOthersOnDeactivation)
-    }
-
-    func prepare() async {
-        guard !preparing, isOpen, mode == .idle else { return }
+        setPosition(position, precise: true)
+        refreshWaveform(debounce: false)
         preparing = true
         defer { preparing = false }
         let permission = AVAudioApplication.shared.recordPermission
@@ -78,231 +100,455 @@ final class Studio: ObservableObject {
             microphoneGranted = permission == .granted
         }
         guard isOpen else { return }
-        do { try configureSession(inputRequired: microphoneGranted) }
-        catch { self.error = error.localizedDescription }
+        do {
+            try configureSession(inputRequired: microphoneGranted)
+            warmMonitorIfRequested()
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func close() {
+        isOpen = false
+        waveformJob?.cancel()
+        saveJob?.cancel()
+        suspend()
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        observers.removeAll()
+        try? session.setActive(false, options: .notifyOthersOnDeactivation)
+        primed = false
+    }
+
+    func suspend() {
+        resumeAfterScrub = nil
+        finishCurrent(rewarm: false)
+        disposeGraph()
+        save()
     }
 
     func changeRoute() {
-        guard mode == .idle else { return }
-        do { try configureSession(inputRequired: microphoneGranted) }
-        catch { self.error = error.localizedDescription }
+        guard mode == .paused, !preparing else { return }
+        disposeGraph()
+        do {
+            try configureSession(inputRequired: microphoneGranted)
+            warmMonitorIfRequested()
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func chooseMicrophone(_ choice: Microphone) {
+        monitoring.microphone = choice
+        monitoring.inputID = nil
+        changeRoute()
+    }
+
+    func chooseInput(_ id: String) {
+        monitoring.inputID = id.isEmpty ? nil : id
+        changeRoute()
+    }
+
+    func chooseBluetooth(_ choice: BluetoothMode) {
+        monitoring.bluetooth = choice
+        changeRoute()
+    }
+
+    func setMonitoring(_ enabled: Bool) {
+        monitoring.enabled = enabled
+        if mode == .paused {
+            if enabled { warmMonitorIfRequested() }
+            else { disposeGraph() }
+        }
     }
 
     private func configureSession(inputRequired: Bool) throws {
+        primed = false
         routeNote = nil
         if !inputRequired {
             try session.setCategory(.playback, mode: .default)
             try session.setActive(true)
-            refreshRoute()
-            return
+        } else {
+            let result = try AudioRouting.activate(session, microphone: monitoring.microphone,
+                                                   inputID: monitoring.inputID, bluetooth: monitoring.bluetooth)
+            routeNote = result.issue
         }
-
-        let result = try AudioRouting.activate(session, microphone: microphone, inputID: preferredInputID, bluetooth: bluetooth)
+        primed = true
         refreshRoute()
-        routeNote = result.issue
-        if result.requested && report.qualityEnabled != true && routeNote == nil {
-            routeNote = "High-quality Bluetooth was requested. iOS reports it is inactive on this route."
-        }
     }
 
     private func refreshRoute() {
         report = RouteReport(session)
         inputs = session.availableInputs ?? []
-        if !report.headphones { monitoring = false }
+        applyMix()
     }
 
-    func applyMix() {
-        let gain: Float
-        switch mode {
-        case .recording: gain = monitoring && report.headphones ? project.mix.monitor : 0
-        case .review: gain = project.mix.vocal
-        default: gain = 0
-        }
-        graph?.apply(project.mix, voiceGain: gain)
+    private func refreshMixOutput() {
+        let gain = MonitorGate.gain(requested: monitoring.enabled && (mode == .recording || mode == .paused),
+                                    route: report, level: monitoring.volume)
+        graph?.apply(project.mix, monitorGain: gain, monitorProtection: monitoring.antiClipping)
+        monitorActive = gain > 0 && graph?.livePath != nil && graph?.engine.isRunning == true
+    }
+
+    private func applyMix() { refreshMixOutput() }
+
+    func mixChanged() {
+        applyMix()
+        shareURL = nil
+        if mode == .paused && position > playbackDuration { setPosition(playbackDuration, precise: true) }
+        scheduleSave()
+        refreshWaveform()
     }
 
     func save() {
+        saveJob?.cancel()
         project.keepTakeEdits()
+        project.playhead = position
         project.updated = Date()
         do { try ProjectStore.save(project) }
         catch { self.error = error.localizedDescription }
     }
 
-    func seek(_ newPosition: Double) {
-        guard mode == .idle else { return }
-        position = min(max(0, newPosition), playbackDuration)
-        video.seek(to: CMTime(seconds: min(position, project.duration), preferredTimescale: 600),
-                   toleranceBefore: .zero, toleranceAfter: .zero)
+    private func scheduleSave() {
+        saveJob?.cancel()
+        saveJob = Task {
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled else { return }
+            save()
+        }
     }
 
-    func start(_ next: Mode) {
-        guard !preparing, mode == .idle else { return }
+    func checkpoint() { scheduleSave() }
+
+    func playPause() {
+        guard mode != .recording else { return }
+        if mode == .playing { finishCurrent(rewarm: true) }
+        else { start(recording: false) }
+    }
+
+    func recordStop() {
+        if mode == .recording {
+            finishCurrent(rewarm: true)
+        } else {
+            if mode == .playing { finishCurrent(rewarm: false) }
+            start(recording: true)
+        }
+    }
+
+    func jump(by seconds: Double) {
+        guard mode != .recording else { return }
+        beginScrub()
+        scrub(to: position + seconds)
+        endScrub()
+    }
+
+    func beginScrub() {
+        guard mode != .recording, resumeAfterScrub == nil else { return }
+        let wasPlaying = mode == .playing
+        if wasPlaying { finishCurrent(rewarm: false, savePosition: false) }
+        resumeAfterScrub = wasPlaying
+    }
+
+    func scrub(to seconds: Double) {
+        guard mode != .recording, resumeAfterScrub != nil else { return }
+        setPosition(seconds, precise: false)
+    }
+
+    func endScrub() {
+        guard let resume = resumeAfterScrub else { return }
+        resumeAfterScrub = nil
+        setPosition(position, precise: true)
+        if resume, position < playbackDuration { start(recording: false) }
+        else {
+            scheduleSave()
+            refreshWaveform()
+            warmMonitorIfRequested()
+        }
+    }
+
+    private func setPosition(_ seconds: Double, precise: Bool) {
+        position = min(max(0, seconds), playbackDuration)
+        let frame = CMTime(seconds: min(position, project.duration), preferredTimescale: 60_000)
+        let tolerance = precise ? CMTime.zero : CMTime(seconds: 0.04, preferredTimescale: 600)
+        video.currentItem?.cancelPendingSeeks()
+        video.seek(to: frame, toleranceBefore: tolerance, toleranceAfter: tolerance)
+    }
+
+    private func warmMonitorIfRequested() {
+        guard isOpen, primed, mode == .paused, microphoneGranted, monitoring.enabled, report.headphones,
+              graph == nil, !exporting, resumeAfterScrub == nil else { return }
         do {
-            if next == .recording {
-                guard microphoneGranted else { throw StudioError.message("Enable microphone access in Settings to record a take.") }
-                if position >= project.duration - 0.05 { seek(0) }
+            let music = try AVAudioFile(forReading: project.instrumental)
+            let live = try buildGraph(music: music, voice: nil, live: true)
+            live.engine.prepare()
+            try live.engine.start()
+            applyMix()
+        } catch {
+            disposeGraph()
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func buildGraph(music: AVAudioFile, voice: AVAudioFile?, live: Bool) throws -> PerformanceGraph {
+        let graph = try PerformanceGraph(musicFormat: music.processingFormat, voiceFormat: voice?.processingFormat, live: live)
+        let mixer = graph.engine.mainMixerNode
+        mixer.installTap(onBus: 0, bufferSize: 1024, format: nil) { [outputMeter] buffer, _ in
+            outputMeter.update(buffer)
+        }
+        self.graph = graph
+        graphPorts = report.ports
+        graphRate = report.sampleRate
+        musicFile = music
+        takeFile = voice
+        startTimer()
+        return graph
+    }
+
+    private func start(recording: Bool) {
+        guard !preparing, !exporting, mode == .paused, resumeAfterScrub == nil else { return }
+        if recording {
+            guard microphoneGranted else {
+                error = "Enable microphone access in Settings to record a take."
+                return
             }
-            // Avoid reconfiguring an already-primed recording route on every take.
-            if session.category != .playAndRecord || !microphoneGranted {
-                try configureSession(inputRequired: next == .recording)
+            guard position < project.duration - 0.05 else {
+                error = "Move the playhead before the end of the video to start recording."
+                return
+            }
+        }
+        waveformJob?.cancel()
+        waveformUpdating = false
+        do {
+            // A warm monitoring/recording graph already owns the configured playAndRecord route.
+            // Reapply session preferences only if it was never prepared or after an interruption.
+            if !primed || (recording && session.category != .playAndRecord) {
+                try configureSession(inputRequired: microphoneGranted)
             }
             refreshRoute()
-            let instrumental = try AVAudioFile(forReading: project.instrumental)
-            let previousTake = try next == .review ? project.take.map { try AVAudioFile(forReading: $0) } : nil
-            let graph = try PerformanceGraph(musicFormat: instrumental.processingFormat,
-                voiceFormat: previousTake?.processingFormat, live: next == .recording)
-            self.graph = graph
-            musicFile = instrumental
-            takeFile = previousTake
-            mode = next
-            applyMix()
-
-            if next == .recording {
-                let input = graph.engine.inputNode
-                let format = input.outputFormat(forBus: 0)
-                let url = project.folder.appendingPathComponent("Take-\(UUID().uuidString).caf")
-                let writer = try Capture(url: url, format: format)
-                capture = writer
-                input.installTap(onBus: 0, bufferSize: 512, format: format) { buffer, time in
-                    writer.receive(buffer, at: time)
-                }
+            let graph: PerformanceGraph
+            let instrumental: AVAudioFile
+            let previousTake: AVAudioFile?
+            if recording, let existing = self.graph, existing.livePath != nil,
+               existing.engine.isRunning, let openMusic = musicFile {
+                graph = existing
+                instrumental = openMusic
+                previousTake = nil
+            } else {
+                disposeGraph()
+                instrumental = try AVAudioFile(forReading: project.instrumental)
+                previousTake = try recording ? nil : project.take.map { try AVAudioFile(forReading: $0) }
+                graph = try buildGraph(music: instrumental, voice: previousTake, live: recording)
             }
 
-            endPosition = next == .review ? playbackDuration : project.duration
-            startPosition = position >= endPosition - 0.05 ? 0 : position
+            mode = recording ? .recording : .playing
+            applyMix()
+            if recording, let path = graph.livePath {
+                let url = project.folder.appendingPathComponent("Take-\(UUID().uuidString).caf")
+                let writer = try Capture(url: url, format: path.format)
+                graph.engine.inputNode.installTap(onBus: 0, bufferSize: 512, format: path.format) { buffer, time in
+                    writer.receive(buffer, at: time)
+                }
+                capture = writer
+            }
+
+            endPosition = recording ? project.duration : playbackDuration
+            let start = !recording && position >= endPosition - 0.03 ? 0 : position
             let frame = min(instrumental.length,
-                            AVAudioFramePosition((startPosition * instrumental.processingFormat.sampleRate).rounded()))
+                            AVAudioFramePosition((start * instrumental.processingFormat.sampleRate).rounded()))
             if frame < instrumental.length {
                 graph.music.scheduleSegment(instrumental, startingFrame: frame,
                     frameCount: AVAudioFrameCount(min(instrumental.length - frame, AVAudioFramePosition(UInt32.max))), at: nil)
             }
-            let vocal = previousTake.flatMap { VocalSegment(file: $0, project: project, position: startPosition) }
+            let vocal = previousTake.flatMap { VocalSegment(file: $0, project: project, position: start) }
             if let previousTake, let vocal {
                 graph.voice?.scheduleSegment(previousTake, startingFrame: vocal.firstFrame, frameCount: vocal.frames, at: nil)
             }
-            graph.engine.prepare()
-            try graph.engine.start()
-            startHostTime = mach_absolute_time() + AVAudioTime.hostTime(forSeconds: 0.20)
-            graph.music.play(at: AVAudioTime(hostTime: startHostTime))
+            if !graph.engine.isRunning {
+                graph.engine.prepare()
+                try graph.engine.start()
+            }
+            let anchor = StudioClock(origin: mach_absolute_time() + AVAudioTime.hostTime(forSeconds: 0.20),
+                                     position: start)
+            clock = anchor
+            position = start
+            graph.music.play(at: AVAudioTime(hostTime: anchor.origin))
             if let vocal {
-                graph.voice?.play(at: AVAudioTime(hostTime: startHostTime + AVAudioTime.hostTime(forSeconds: vocal.start)))
+                graph.voice?.play(at: AVAudioTime(hostTime: anchor.hostTime(after: vocal.start)))
             }
-            let host = CMTime(seconds: AVAudioTime.seconds(forHostTime: startHostTime), preferredTimescale: 1_000_000_000)
-            if startPosition < project.duration {
-                video.setRate(1, time: CMTime(seconds: startPosition, preferredTimescale: 600), atHostTime: host)
+            video.currentItem?.cancelPendingSeeks()
+            if start < project.duration {
+                video.setRate(1, time: anchor.videoTime, atHostTime: anchor.hostTime)
             }
-            timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-                Task { @MainActor in self?.tick() }
-            }
+            applyMix()
         } catch {
-            tearDown()
+            disposeGraph()
+            mode = .paused
             self.error = error.localizedDescription
         }
     }
 
-    func stop() {
+    private func finishCurrent(rewarm: Bool, savePosition: Bool = true) {
         let previous = mode
+        guard previous != .paused else { return }
         let writer = capture
-        let origin = startHostTime
-        let timelineStart = startPosition
-        tearDown(removeTake: false)
-        guard previous == .recording, let writer else { return }
-        do {
-            let first = try writer.finish()
-            guard origin > 0 else { throw StudioError.message("The instrumental did not start.") }
-            let alignment = timelineStart + AVAudioTime.seconds(forHostTime: first) - AVAudioTime.seconds(forHostTime: origin)
-            var saved = project
-            saved.add(VocalTake(name: writer.url.lastPathComponent, alignment: alignment, date: Date()))
-            saved.updated = Date()
-            try ProjectStore.save(saved)
-            project = saved
-            position = timelineStart
-            seek(position)
-            Task { await loadWaveform() }
-        } catch {
+        let anchor = clock
+        if let anchor { position = min(endPosition, anchor.position(at: mach_absolute_time())) }
+        let keepMonitor = previous == .recording && rewarm && monitoring.enabled && report.headphones
+        detachCapture()
+        clock = nil
+        mode = .paused
+        graph?.music.stop()
+        graph?.voice?.stop()
+        video.pause()
+        if !keepMonitor { disposeGraph() }
+
+        if let writer, let anchor {
+            do {
+                let first = try writer.finish()
+                let alignment = anchor.alignment(of: first)
+                var saved = project
+                let preRoll = max(0, anchor.position - alignment)
+                saved.add(VocalTake(name: writer.url.lastPathComponent, alignment: alignment, date: Date(), trimStart: preRoll))
+                saved.playhead = position
+                saved.updated = Date()
+                try ProjectStore.save(saved)
+                project = saved
+                shareURL = nil
+                updateTakeDuration()
+            } catch {
+                try? FileManager.default.removeItem(at: writer.url)
+                self.error = error.localizedDescription
+            }
+        } else if let writer {
+            _ = try? writer.finish()
             try? FileManager.default.removeItem(at: writer.url)
-            self.error = error.localizedDescription
         }
+        if savePosition && isOpen {
+            scheduleSave()
+            refreshWaveform()
+        }
+        if rewarm { warmMonitorIfRequested() }
+        applyMix()
     }
 
-    private func tearDown(removeTake: Bool = true) {
+    private func detachCapture() {
+        if capture != nil { graph?.engine.inputNode.removeTap(onBus: 0) }
+        capture = nil
+    }
+
+    private func disposeGraph() {
         timer?.invalidate()
         timer = nil
         graph?.effects?.volume.outputVolume = 0
-        if capture != nil { graph?.engine.inputNode.removeTap(onBus: 0) }
-        graph?.engine.stop()
-        graph?.music.stop()
-        graph?.voice?.stop()
-        if removeTake, let capture {
-            _ = try? capture.finish()
-            try? FileManager.default.removeItem(at: capture.url)
+        let incomplete = capture
+        detachCapture()
+        if let graph {
+            graph.engine.mainMixerNode.removeTap(onBus: 0)
+            graph.music.stop()
+            graph.voice?.stop()
+            graph.engine.stop()
         }
-        capture = nil
+        if let incomplete {
+            _ = try? incomplete.finish()
+            try? FileManager.default.removeItem(at: incomplete.url)
+        }
         graph = nil
         musicFile = nil
         takeFile = nil
-        video.pause()
-        mode = .idle
+        clock = nil
+        monitorActive = false
+        outputLevel = -60
+    }
+
+    private func startTimer() {
+        timer?.invalidate()
+        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.tick() }
+        }
+        self.timer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     private func tick() {
-        guard mode != .idle else { return }
-        let elapsed = AVAudioTime.seconds(forHostTime: mach_absolute_time()) - AVAudioTime.seconds(forHostTime: startHostTime)
-        position = min(endPosition, startPosition + max(0, elapsed))
-        if position >= endPosition { stop() }
+        outputLevel = outputMeter.read()
+        guard let clock, mode != .paused else { return }
+        position = min(endPosition, clock.position(at: mach_absolute_time()))
+        if position >= endPosition { finishCurrent(rewarm: true) }
     }
 
     private func observeAudio() {
         let center = NotificationCenter.default
         observers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: session, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self else { return }
-                let previous = self.report
+                guard let self, self.isOpen else { return }
                 self.refreshRoute()
-                if self.mode != .idle && (previous.ports != self.report.ports || previous.sampleRate != self.report.sampleRate) {
-                    self.stop()
-                    self.routeNote = "Audio route changed. Playback stopped and the captured take was saved when possible."
+                if self.graph != nil && (self.graphPorts != self.report.ports || self.graphRate != self.report.sampleRate) {
+                    self.finishCurrent(rewarm: false)
+                    self.disposeGraph()
+                    self.routeNote = "Audio route changed. Start again on the active route."
                 }
-                self.applyMix()
+                if self.mode == .paused { self.warmMonitorIfRequested() }
             }
         })
         observers.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: session, queue: .main) { [weak self] note in
             guard note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt == AVAudioSession.InterruptionType.began.rawValue else { return }
-            Task { @MainActor in self?.stop() }
+            Task { @MainActor in
+                self?.primed = false
+                self?.suspend()
+            }
         })
         observers.append(center.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] note in
             let engine = note.object as? AVAudioEngine
             Task { @MainActor in
-                guard let self, self.graph?.engine === engine, self.mode != .idle else { return }
-                self.stop()
+                guard let self, let engine, self.graph?.engine === engine, !engine.isRunning else { return }
+                self.finishCurrent(rewarm: false)
+                self.disposeGraph()
                 self.routeNote = "Audio hardware changed. Start again to use the new configuration."
             }
         })
     }
 
     func selectTake(_ take: VocalTake) {
-        guard mode == .idle, take.name != project.takeName else { return }
+        guard mode == .paused, take.name != project.takeName else { return }
         project.select(take)
         shareURL = nil
+        updateTakeDuration()
+        setPosition(position, precise: true)
         save()
-        Task { await loadWaveform() }
+        refreshWaveform(debounce: false)
     }
 
-    private func loadWaveform() async {
-        guard let take = project.take else { waveform = []; takeDuration = 0; return }
-        if let file = try? AVAudioFile(forReading: take) {
-            takeDuration = Double(file.length) / file.processingFormat.sampleRate
+    private func updateTakeDuration() {
+        guard let url = project.take, let file = try? AVAudioFile(forReading: url) else { takeDuration = 0; return }
+        takeDuration = Double(file.length) / file.processingFormat.sampleRate
+    }
+
+    private func refreshWaveform(debounce: Bool = true) {
+        guard mode == .paused, isOpen, !exporting else { return }
+        waveformJob?.cancel()
+        waveformUpdating = true
+        let snapshot = project
+        waveformJob = Task {
+            do {
+                if debounce { try await Task.sleep(for: .milliseconds(350)) }
+                let peaks = try await StudioExport.timeline(snapshot)
+                guard !Task.isCancelled else { return }
+                waveform = peaks
+                waveformUpdating = false
+            } catch {
+                if !Task.isCancelled { waveformUpdating = false }
+            }
         }
-        let bars = await StudioExport.waveform(take)
-        if project.take == take { waveform = bars }
     }
 
     func export(compressed: Bool) {
-        guard !exporting, mode == .idle else { return }
+        guard !exporting, mode == .paused else { return }
+        waveformJob?.cancel()
+        waveformUpdating = false
+        disposeGraph()
         exporting = true
         let snapshot = project
         Task {
-            defer { exporting = false }
+            defer {
+                exporting = false
+                refreshWaveform()
+                warmMonitorIfRequested()
+            }
             do { shareURL = try await StudioExport.render(snapshot, compressed: compressed) }
             catch { self.error = error.localizedDescription }
         }

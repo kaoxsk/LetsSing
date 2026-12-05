@@ -2,7 +2,7 @@ name: Build Let’s Sing IPA
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, studio-2.0]
 permissions:
   contents: read
 jobs:
@@ -35,7 +35,7 @@ jobs:
           unzip -tq LetsSing.ipa
       - uses: actions/upload-artifact@v4
         with:
-          name: LetsSing-IPA
+          name: LetsSing-Studio-2.0-IPA
           path: LetsSing.ipa
           if-no-files-found: error
   test:
@@ -43,7 +43,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Test project persistence, waveform and WAV/M4A export
+      - name: Test monitoring, sync, project persistence and exports
         run: |
           set -euo pipefail
           brew list --versions xcodegen || brew install xcodegen

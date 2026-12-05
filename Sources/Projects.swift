@@ -33,6 +33,49 @@ enum VocalPreset: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+enum RoomSpace: String, Codable, CaseIterable, Identifiable {
+    case off = "Off"
+    case studio = "Studio"
+    case chamber = "Chamber"
+    case hall = "Hall"
+
+    var id: String { rawValue }
+    var preset: AVAudioUnitReverbPreset? {
+        switch self {
+        case .off: nil
+        case .studio: .smallRoom
+        case .chamber: .mediumChamber
+        case .hall: .largeHall
+        }
+    }
+}
+
+struct RoomSettings: Codable, Equatable {
+    var preset: RoomSpace = .off
+    var intensity: Float = 0.25
+    var space: Float = 0.6
+    var wet: Float { preset == .off ? 0 : min(65, intensity * space * 65) }
+}
+
+struct ConsoleMix: Codable, Equatable {
+    var master: Float = 1
+    var balance: Float = 0
+    var antiClipping = true
+    var instrumentalSolo = false
+    var instrumentalMute = false
+    var vocalsSolo = false
+    var vocalsMute = false
+    var instrumentalRoom = RoomSettings()
+    var masterRoom = RoomSettings()
+
+    var instrumentalGain: Float {
+        instrumentalMute || (vocalsSolo && !instrumentalSolo) ? 0 : 1 - max(0, balance)
+    }
+    var vocalGain: Float {
+        vocalsMute || (instrumentalSolo && !vocalsSolo) ? 0 : 1 + min(0, balance)
+    }
+}
+
 struct Mix: Codable, Equatable {
     var preset: VocalPreset = .studio
     var intensity: Float = 0.75
@@ -43,6 +86,28 @@ struct Mix: Codable, Equatable {
     var offset: Double = 0
     var trimStart: Double = 0
     var trimEnd: Double = 0
+    private var consoleSettings: ConsoleMix?
+    var console: ConsoleMix {
+        get { consoleSettings ?? ConsoleMix() }
+        set { consoleSettings = newValue }
+    }
+
+    mutating func resetInstrumental() {
+        instrumental = Mix().instrumental
+        console.instrumentalRoom = RoomSettings()
+        console.instrumentalSolo = false
+        console.instrumentalMute = false
+    }
+
+    mutating func resetVocals() {
+        let defaults = Mix()
+        preset = defaults.preset
+        intensity = defaults.intensity
+        space = defaults.space
+        vocal = defaults.vocal
+        console.vocalsSolo = false
+        console.vocalsMute = false
+    }
 }
 
 struct VocalTake: Codable, Equatable, Identifiable {
@@ -57,7 +122,7 @@ struct VocalTake: Codable, Equatable, Identifiable {
 
 struct SongProject: Identifiable, Codable, Equatable {
     let id: UUID
-    let title: String
+    var title: String
     let videoName: String
     let duration: Double
     var updated: Date
@@ -65,6 +130,18 @@ struct SongProject: Identifiable, Codable, Equatable {
     var takeOffset: Double?
     var takes: [VocalTake]?
     var mix = Mix()
+    var resumePosition: Double?
+
+    var playhead: Double {
+        get { resumePosition ?? 0 }
+        set { resumePosition = max(0, newValue) }
+    }
+
+    var exportName: String {
+        let safe = title.components(separatedBy: CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "/:")))
+            .filter { !$0.isEmpty }.joined(separator: "–").trimmingCharacters(in: .whitespacesAndNewlines)
+        return safe.isEmpty || safe == "." || safe == ".." ? "Let’s Sing Performance" : String(safe.prefix(90))
+    }
 
     var folder: URL { ProjectStore.root.appendingPathComponent(id.uuidString, isDirectory: true) }
     var video: URL { folder.appendingPathComponent(videoName) }
@@ -150,6 +227,37 @@ enum ProjectStore {
 
     static func save(_ project: SongProject) throws {
         try JSONEncoder().encode(project).write(to: project.folder.appendingPathComponent("Project.json"), options: .atomic)
+    }
+
+    static func rename(_ project: SongProject, to name: String) throws {
+        let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { throw StudioError.message("Enter a project name.") }
+        var copy = project
+        copy.title = title
+        copy.updated = Date()
+        try save(copy)
+    }
+
+    static func duplicate(_ project: SongProject) async throws -> SongProject {
+        try await Task.detached(priority: .userInitiated) {
+            let id = UUID()
+            let folder = root.appendingPathComponent(id.uuidString)
+            let staging = root.appendingPathComponent(".copy-" + id.uuidString)
+            let fm = FileManager.default
+            defer { try? fm.removeItem(at: staging) }
+            try fm.copyItem(at: project.folder, to: staging)
+            var copy = SongProject(id: id, title: project.title + " Copy", videoName: project.videoName,
+                duration: project.duration, updated: Date(), takeName: project.takeName,
+                takeOffset: project.takeOffset, takes: project.takes, mix: project.mix)
+            copy.playhead = project.playhead
+            try JSONEncoder().encode(copy).write(to: staging.appendingPathComponent("Project.json"), options: .atomic)
+            try fm.moveItem(at: staging, to: folder)
+            return copy
+        }.value
+    }
+
+    static func delete(_ project: SongProject) throws {
+        try FileManager.default.removeItem(at: project.folder)
     }
 
     static func importMovie(_ input: URL) async throws -> SongProject {

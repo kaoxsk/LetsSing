@@ -5,10 +5,12 @@ import UniformTypeIdentifiers
 
 @main
 struct LetsSingApp: App {
+    @AppStorage(StudioAppearance.preferenceKey) private var accent = StudioAppearance.officialAccent
     var body: some Scene {
         WindowGroup {
             LibraryView()
-                .tint(Color(red: 0.97, green: 0.35, blue: 0.53))
+                .tint(StudioAppearance.color(accent))
+                .preferredColorScheme(.dark)
         }
     }
 }
@@ -18,7 +20,11 @@ struct LibraryView: View {
     @State private var selected: SongProject?
     @State private var photosItem: PhotosPickerItem?
     @State private var choosingFile = false
-    @State private var diagnostics = false
+    @State private var showSettings = false
+    @State private var renaming: SongProject?
+    @State private var newTitle = ""
+    @State private var deleting: SongProject?
+    @State private var copying = false
     @State private var importing = false
     @State private var error: String?
 
@@ -61,14 +67,30 @@ struct LibraryView: View {
                             }
                         }
                         .buttonStyle(.plain)
+                        .contextMenu {
+                            Button("Rename", systemImage: "pencil") {
+                                newTitle = project.title
+                                renaming = project
+                            }
+                            Button("Duplicate", systemImage: "plus.square.on.square") {
+                                Task { await duplicate(project) }
+                            }
+                            Button("Delete", systemImage: "trash", role: .destructive) { deleting = project }
+                        }
                     }
                 }
             }
+            .disabled(copying)
+            .overlay(alignment: .bottom) {
+                if copying { ProgressView("Duplicating project…").padding().glassEffect() }
+            }
+            .scrollContentBackground(.hidden)
+            .background(.black)
             .navigationTitle("Let’s Sing")
             .toolbar {
-                Button("Settings", systemImage: "gearshape") { diagnostics = true }
+                Button("Settings", systemImage: "gearshape") { showSettings = true }
             }
-            .sheet(isPresented: $diagnostics) { DiagnosticsView() }
+            .sheet(isPresented: $showSettings) { AppearanceSettings() }
             .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.movie]) { result in
                 switch result {
                 case .success(let url): Task { await importProject(url) }
@@ -94,6 +116,24 @@ struct LibraryView: View {
                     .interactiveDismissDisabled()
             }
             .task { refresh() }
+            .alert("Rename project", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } }),
+                   presenting: renaming) { project in
+                TextField("Project name", text: $newTitle)
+                Button("Save") {
+                    do { try ProjectStore.rename(project, to: newTitle); refresh() }
+                    catch { self.error = error.localizedDescription }
+                }
+                Button("Cancel", role: .cancel) {}
+            }
+            .confirmationDialog("Delete this project?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+                                titleVisibility: .visible, presenting: deleting) { project in
+                Button("Delete project", role: .destructive) {
+                    do { try ProjectStore.delete(project); refresh() }
+                    catch { self.error = error.localizedDescription }
+                }
+            } message: { project in
+                Text("The video and all vocal takes in “\(project.title)” will be removed from this device.")
+            }
             .alert("Let’s Sing", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
                 Button("OK") { error = nil }
             } message: { Text(error ?? "") }
@@ -109,278 +149,17 @@ struct LibraryView: View {
         } catch { self.error = error.localizedDescription }
     }
 
+    private func duplicate(_ project: SongProject) async {
+        guard !copying else { return }
+        copying = true
+        defer { copying = false }
+        do { _ = try await ProjectStore.duplicate(project); refresh() }
+        catch { self.error = error.localizedDescription }
+    }
+
     private func refresh() {
         do { projects = try ProjectStore.list() }
         catch { self.error = error.localizedDescription }
-    }
-}
-
-@MainActor
-struct StudioView: View {
-    @StateObject private var studio: Studio
-    @State private var fullScreen = false
-    @Environment(\.scenePhase) private var scenePhase
-    let close: () -> Void
-
-    init(project: SongProject, close: @escaping () -> Void) {
-        _studio = StateObject(wrappedValue: Studio(project: project))
-        self.close = close
-    }
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
-                    if !fullScreen {
-                        LyricsPanel(player: studio.video, fullScreen: false)
-                            .aspectRatio(16/9, contentMode: .fit)
-                            .clipShape(.rect(cornerRadius: 18))
-                            .overlay(alignment: .bottomTrailing) {
-                                Button("Full screen", systemImage: "arrow.up.left.and.arrow.down.right") { fullScreen = true }
-                                    .labelStyle(.iconOnly)
-                                    .buttonStyle(.glass)
-                                    .padding(10)
-                            }
-                    }
-                    transport
-                    mixControls
-                    routeControls
-                    if studio.project.take != nil { editing }
-                }
-                .padding()
-            }
-            .navigationTitle(studio.project.title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") {
-                        studio.close()
-                        UIApplication.shared.isIdleTimerDisabled = false
-                        close()
-                    }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") { studio.save() }
-                }
-            }
-        }
-        .task {
-            UIApplication.shared.isIdleTimerDisabled = true
-            await studio.open()
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .background { studio.stop() }
-        }
-        .fullScreenCover(isPresented: $fullScreen) {
-            ZStack(alignment: .topTrailing) {
-                LyricsPanel(player: studio.video, fullScreen: true)
-                    .ignoresSafeArea()
-                Button("Close full screen", systemImage: "xmark") { fullScreen = false }
-                    .labelStyle(.iconOnly)
-                    .buttonStyle(.glass)
-                    .padding()
-                if studio.mode == .recording {
-                    HStack {
-                        Image(systemName: "record.circle.fill").foregroundStyle(.red)
-                        Text(clock(studio.position)).monospacedDigit()
-                        Button("Stop recording") { studio.stop() }
-                    }
-                    .padding(12)
-                    .background(.regularMaterial, in: .capsule)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                    .padding()
-                }
-            }
-            .preferredColorScheme(.dark)
-        }
-        .alert("Studio", isPresented: Binding(get: { studio.error != nil }, set: { if !$0 { studio.error = nil } })) {
-            Button("OK") { studio.error = nil }
-        } message: { Text(studio.error ?? "") }
-    }
-
-    private var transport: some View {
-        VStack(spacing: 12) {
-            if !studio.waveform.isEmpty {
-                WaveformShape(bars: studio.waveform)
-                    .fill(.tint)
-                    .frame(height: 52)
-                    .accessibilityLabel("Recorded vocal waveform")
-            }
-            Slider(value: Binding(get: { studio.position }, set: { studio.seek($0) }),
-                   in: 0...max(studio.playbackDuration, 0.01))
-                .disabled(studio.mode != .idle)
-                .accessibilityLabel("Timeline position")
-            HStack {
-                Text(clock(studio.position))
-                Spacer()
-                Text(clock(studio.playbackDuration))
-            }
-            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-            HStack(spacing: 14) {
-                if studio.mode == .idle {
-                    Button("Instrumental", systemImage: "play.fill") { studio.start(.instrumental) }
-                        .buttonStyle(.bordered)
-                    Button("Record", systemImage: "mic.fill") {
-                        studio.start(.recording)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    if studio.project.take != nil {
-                        Button("Review", systemImage: "headphones") { studio.start(.review) }
-                            .buttonStyle(.bordered)
-                    }
-                } else {
-                    Button(studio.mode == .recording ? "Stop recording" : "Stop playback", systemImage: "stop.fill") {
-                        studio.stop()
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
-            }
-            .disabled(studio.preparing || studio.exporting)
-        }
-    }
-
-    private var mixControls: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Vocal mix").font(.title2.bold())
-            Picker("Preset", selection: $studio.project.mix.preset) {
-                ForEach(VocalPreset.allCases) { Text($0.rawValue).tag($0) }
-            }
-            LabeledContent("Intensity") { valueSlider($studio.project.mix.intensity, label: "Effect intensity") }
-            LabeledContent("Space") { valueSlider($studio.project.mix.space, label: "Reverb space", limit: 1.5) }
-            LabeledContent("Instrumental") { valueSlider($studio.project.mix.instrumental, label: "Instrumental volume") }
-            LabeledContent("Vocal track") { valueSlider($studio.project.mix.vocal, label: "Vocal volume") }
-            Toggle("Live monitoring", isOn: $studio.monitoring)
-                .disabled(!studio.report.headphones)
-            if studio.monitoring {
-                LabeledContent("Monitor level") { valueSlider($studio.project.mix.monitor, label: "Monitoring volume") }
-            } else if !studio.report.headphones {
-                Text("Connect headphones to enable vocal monitoring.")
-                    .font(.footnote).foregroundStyle(.secondary)
-            }
-        }
-        .onChange(of: studio.project.mix) { _, _ in studio.applyMix() }
-    }
-
-    private var routeControls: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Audio route").font(.title2.bold())
-            VStack(alignment: .leading, spacing: 12) {
-                Picker("Route preference", selection: $studio.microphone) {
-                    ForEach(Microphone.allCases) { Text($0.rawValue).tag($0) }
-                }
-                .onChange(of: studio.microphone) { _, _ in
-                    studio.preferredInputID = nil
-                    studio.changeRoute()
-                }
-                Picker("Microphone", selection: $studio.preferredInputID) {
-                    Text("Use route preference").tag(nil as String?)
-                    ForEach(studio.inputs, id: \.uid) { port in
-                        Text(port.portName).tag(Optional(port.uid))
-                    }
-                }
-                .onChange(of: studio.preferredInputID) { _, _ in studio.changeRoute() }
-                Picker("Bluetooth", selection: $studio.bluetooth) {
-                    ForEach(BluetoothMode.allCases) { Text($0.rawValue).tag($0) }
-                }
-                .onChange(of: studio.bluetooth) { _, _ in studio.changeRoute() }
-            }
-            .disabled(studio.mode != .idle || studio.preparing)
-            LabeledContent("Active input", value: studio.report.input.isEmpty ? "None" : studio.report.input)
-            LabeledContent("Active output", value: studio.report.output.isEmpty ? "None" : studio.report.output)
-            if let note = studio.routeNote { Text(note).font(.footnote).foregroundStyle(.secondary) }
-            DisclosureGroup("Latency and Bluetooth diagnostics") {
-                VStack(alignment: .leading, spacing: 7) {
-                    LabeledContent("Input latency", value: milliseconds(studio.report.inputLatency))
-                    LabeledContent("Output latency", value: milliseconds(studio.report.outputLatency))
-                    LabeledContent("I/O buffer", value: milliseconds(studio.report.bufferDuration))
-                    LabeledContent("Round-trip estimate", value: milliseconds(studio.report.estimatedRoundTrip))
-                    LabeledContent("Sample rate", value: "\(Int(studio.report.sampleRate)) Hz")
-                    LabeledContent("HQ supported", value: availability(studio.report.qualitySupported))
-                    LabeledContent("HQ enabled", value: availability(studio.report.qualityEnabled))
-                    Text("The estimate uses the active session’s reported values. Adjust the recorded take’s timing independently below.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-                .padding(.top, 8)
-            }
-        }
-    }
-
-    private var editing: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Edit take").font(.title2.bold())
-            if studio.project.availableTakes.count > 1 {
-                Picker("Recording", selection: Binding(
-                    get: { studio.project.takeName ?? "" },
-                    set: { name in
-                        if let take = studio.project.availableTakes.first(where: { $0.name == name }) {
-                            studio.selectTake(take)
-                        }
-                    })) {
-                    ForEach(studio.project.availableTakes) { take in
-                        Text(take.date.formatted(date: .abbreviated, time: .standard)).tag(take.name)
-                    }
-                }
-            }
-            LabeledContent("Vocal offset", value: milliseconds(studio.project.mix.offset))
-            Slider(value: $studio.project.mix.offset, in: -1...1, step: 0.005)
-                .accessibilityLabel("Vocal offset")
-            if studio.takeDuration > 0.2 {
-                LabeledContent("Trim start", value: clock(studio.project.mix.trimStart))
-                Slider(value: $studio.project.mix.trimStart,
-                       in: 0...max(0.01, studio.takeDuration - studio.project.mix.trimEnd - 0.1))
-                    .accessibilityLabel("Trim start")
-                LabeledContent("Trim end", value: clock(studio.project.mix.trimEnd))
-                Slider(value: $studio.project.mix.trimEnd,
-                       in: 0...max(0.01, studio.takeDuration - studio.project.mix.trimStart - 0.1))
-                    .accessibilityLabel("Trim end")
-            }
-            if studio.exporting {
-                ProgressView("Rendering performance…")
-            } else {
-                Menu("Export performance", systemImage: "square.and.arrow.up") {
-                    Button("M4A") { studio.export(compressed: true) }
-                    Button("WAV") { studio.export(compressed: false) }
-                }
-                if let url = studio.shareURL {
-                    ShareLink(item: url) { Label("Share or save in Files", systemImage: "square.and.arrow.up") }
-                }
-            }
-        }
-        .disabled(studio.mode != .idle)
-    }
-
-    private func valueSlider(_ value: Binding<Float>, label: String, limit: Float = 1) -> some View {
-        Slider(value: value, in: 0...limit).accessibilityLabel(label)
-    }
-
-    private func availability(_ value: Bool?) -> String {
-        value.map { $0 ? "Yes" : "No" } ?? "No Bluetooth mic capability reported"
-    }
-
-    private func milliseconds(_ seconds: Double) -> String {
-        String(format: "%.0f ms", seconds * 1_000)
-    }
-}
-
-private func clock(_ duration: Double) -> String {
-    let seconds = Int(max(0, duration))
-    return String(format: "%d:%02d", seconds / 60, seconds % 60)
-}
-
-struct WaveformShape: Shape {
-    let bars: [Float]
-
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        guard !bars.isEmpty else { return path }
-        let step = rect.width / CGFloat(bars.count)
-        for (index, level) in bars.enumerated() {
-            let height = max(1, CGFloat(min(1, level)) * rect.height)
-            path.addRoundedRect(in: CGRect(x: CGFloat(index) * step, y: (rect.height - height) / 2,
-                                          width: step * 0.65, height: height),
-                                cornerSize: CGSize(width: 1, height: 1))
-        }
-        return path
     }
 }
 

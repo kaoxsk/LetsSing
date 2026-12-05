@@ -1,4 +1,5 @@
 import AVFoundation
+import Accelerate
 import AudioToolbox
 import Foundation
 
@@ -57,60 +58,149 @@ final class VocalEffects {
     }
 }
 
-final class PerformanceGraph {
-    let engine = AVAudioEngine()
-    let music = AVAudioPlayerNode()
-    let musicGain = AVAudioMixerNode()
-    let voice: AVAudioPlayerNode?
-    let effects: VocalEffects?
-    private let sum = AVAudioMixerNode()
-    private let monoToStereo = AVAudioMixerNode()
-    private let limiter = AVAudioUnitEffect(audioComponentDescription: AudioComponentDescription(
+private func peakLimiter() -> AVAudioUnitEffect {
+    AVAudioUnitEffect(audioComponentDescription: AudioComponentDescription(
         componentType: kAudioUnitType_Effect,
         componentSubType: kAudioUnitSubType_PeakLimiter,
         componentManufacturer: kAudioUnitManufacturer_Apple,
         componentFlags: 0,
         componentFlagsMask: 0
     ))
+}
+
+/// The same input path serves the diagnostic test and the recording studio.
+final class LiveVocalPath {
+    let effects: VocalEffects
+    let format: AVAudioFormat
+    private let protection = peakLimiter()
+
+    init(engine: AVAudioEngine, source: AVAudioNode, inputFormat: AVAudioFormat,
+         destination: AVAudioMixerNode, bus: AVAudioNodeBus) throws {
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0,
+              let stereo = AVAudioFormat(standardFormatWithSampleRate: inputFormat.sampleRate, channels: 2) else {
+            throw StudioError.message("iOS did not provide a usable microphone format.")
+        }
+        format = inputFormat
+        let converter = AVAudioMixerNode()
+        engine.attach(converter)
+        engine.connect(source, to: converter, format: inputFormat)
+        effects = VocalEffects(engine: engine, source: converter, format: stereo)
+        effects.volume.outputVolume = 0
+        engine.attach(protection)
+        protection.bypass = true
+        engine.connect(effects.volume, to: protection, format: stereo)
+        engine.connect(protection, to: destination, fromBus: 0, toBus: bus, format: stereo)
+    }
+
+    func apply(_ mix: Mix, level: Float, protect: Bool) {
+        protection.bypass = !protect
+        effects.apply(mix, volume: level)
+    }
+}
+
+final class LevelMeter {
+    private let lock = NSLock()
+    private var db = Float(-60)
+
+    func read() -> Float {
+        lock.lock()
+        defer { lock.unlock() }
+        return db
+    }
+
+    func update(_ buffer: AVAudioPCMBuffer) {
+        guard buffer.frameLength > 0, let channels = buffer.floatChannelData, buffer.format.channelCount > 0 else { return }
+        var rms = Float(0)
+        for channel in 0..<Int(buffer.format.channelCount) {
+            var value = Float(0)
+            vDSP_rmsqv(channels[channel], 1, &value, vDSP_Length(buffer.frameLength))
+            rms = max(rms, value)
+        }
+        guard lock.try() else { return }
+        db = max(-60, min(0, 20 * log10f(max(rms, 0.000_001))))
+        lock.unlock()
+    }
+}
+
+private final class RoomEffect {
+    let unit = AVAudioUnitReverb()
+    private var loaded: RoomSpace = .off
+
+    func apply(_ settings: RoomSettings) {
+        let wet = settings.wet
+        if let preset = settings.preset.preset, loaded != settings.preset {
+            unit.loadFactoryPreset(preset)
+            loaded = settings.preset
+        }
+        unit.wetDryMix = wet
+        unit.bypass = wet <= 0
+    }
+}
+
+final class PerformanceGraph {
+    let engine = AVAudioEngine()
+    let music = AVAudioPlayerNode()
+    let musicGain = AVAudioMixerNode()
+    let voice: AVAudioPlayerNode?
+    let effects: VocalEffects?
+    let livePath: LiveVocalPath?
+    private let sum = AVAudioMixerNode()
+    private let instrumentalRoom = RoomEffect()
+    private let masterRoom = RoomEffect()
+    private let limiter = peakLimiter()
 
     init(musicFormat: AVAudioFormat, voiceFormat: AVAudioFormat?, live: Bool) throws {
-        for node in [music, musicGain, sum, monoToStereo, limiter] as [AVAudioNode] { engine.attach(node) }
+        for node in [music, musicGain, sum, instrumentalRoom.unit, masterRoom.unit, limiter] as [AVAudioNode] {
+            engine.attach(node)
+        }
         let sampleRate = live ? engine.outputNode.inputFormat(forBus: 0).sampleRate : 48_000
-        guard let stereo = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2) else {
+        guard sampleRate > 0, let stereo = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2) else {
             throw StudioError.message("The audio output is unavailable.")
         }
         engine.connect(music, to: musicGain, format: musicFormat)
-        engine.connect(musicGain, to: sum, fromBus: 0, toBus: 0, format: stereo)
+        engine.connect(musicGain, to: instrumentalRoom.unit, format: stereo)
+        engine.connect(instrumentalRoom.unit, to: sum, fromBus: 0, toBus: 0, format: stereo)
         if live {
             let input = engine.inputNode
-            let format = input.outputFormat(forBus: 0)
-            guard format.sampleRate > 0, format.channelCount > 0 else {
-                throw StudioError.message("iOS did not provide a usable microphone.")
-            }
+            let path = try LiveVocalPath(engine: engine, source: input, inputFormat: input.outputFormat(forBus: 0),
+                                         destination: sum, bus: 1)
+            livePath = path
+            effects = path.effects
             voice = nil
-            engine.connect(input, to: monoToStereo, format: format)
-            effects = VocalEffects(engine: engine, source: monoToStereo, format: stereo)
         } else if let voiceFormat {
             let player = AVAudioPlayerNode()
+            let converter = AVAudioMixerNode()
             voice = player
+            livePath = nil
             engine.attach(player)
-            engine.connect(player, to: monoToStereo, format: voiceFormat)
-            effects = VocalEffects(engine: engine, source: monoToStereo, format: stereo)
+            engine.attach(converter)
+            engine.connect(player, to: converter, format: voiceFormat)
+            let path = VocalEffects(engine: engine, source: converter, format: stereo)
+            effects = path
+            engine.connect(path.volume, to: sum, fromBus: 0, toBus: 1, format: stereo)
         } else {
             voice = nil
             effects = nil
+            livePath = nil
         }
-        if let effects {
-            engine.connect(effects.volume, to: sum, fromBus: 0, toBus: 1, format: stereo)
-        }
-        engine.connect(sum, to: limiter, format: stereo)
+        engine.connect(sum, to: masterRoom.unit, format: stereo)
+        engine.connect(masterRoom.unit, to: limiter, format: stereo)
         engine.connect(limiter, to: engine.mainMixerNode, format: stereo)
-        engine.mainMixerNode.outputVolume = 0.84
     }
 
-    func apply(_ mix: Mix, voiceGain: Float) {
-        musicGain.outputVolume = mix.instrumental
-        effects?.apply(mix, volume: voiceGain)
+    func apply(_ mix: Mix, monitorGain: Float? = nil, monitorProtection: Bool = false) {
+        let console = mix.console
+        musicGain.outputVolume = mix.instrumental * console.instrumentalGain
+        instrumentalRoom.apply(console.instrumentalRoom)
+        masterRoom.apply(console.masterRoom)
+        limiter.bypass = !console.antiClipping
+        engine.mainMixerNode.outputVolume = console.master * 0.84
+        // The studio's recorded-track fader and its audition Solo/Mute never affect mic monitoring.
+        if let livePath {
+            livePath.apply(mix, level: monitorGain ?? 0, protect: monitorProtection)
+        } else {
+            effects?.apply(mix, volume: mix.vocal * console.vocalGain)
+        }
     }
 }
 
@@ -207,13 +297,26 @@ struct VocalSegment {
 }
 
 enum StudioExport {
+    private static let rate = 48_000.0
+
     static func render(_ project: SongProject, compressed: Bool) async throws -> URL {
         try await Task.detached(priority: .userInitiated) {
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let url = directory.appendingPathComponent(project.title).appendingPathExtension(compressed ? "m4a" : "wav")
+            let url = directory.appendingPathComponent(project.exportName).appendingPathExtension(compressed ? "m4a" : "wav")
             do {
-                try write(project, to: url, compressed: compressed)
+                let settings: [String: Any]
+                if compressed {
+                    settings = [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: rate,
+                                AVNumberOfChannelsKey: 2, AVEncoderBitRateKey: 256_000]
+                } else {
+                    settings = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: rate,
+                                AVNumberOfChannelsKey: 2, AVLinearPCMBitDepthKey: 24,
+                                AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false]
+                }
+                let output = try AVAudioFile(forWriting: url, settings: settings)
+                try renderMix(project, includeTail: true) { buffer, _, _ in try output.write(from: buffer) }
+                guard output.length > 0 else { throw StudioError.message("The exported recording is empty.") }
                 return url
             } catch {
                 try? FileManager.default.removeItem(at: directory)
@@ -222,17 +325,43 @@ enum StudioExport {
         }.value
     }
 
-    private static func write(_ project: SongProject, to url: URL, compressed: Bool) throws {
+    static func timeline(_ project: SongProject) async throws -> [Float] {
+        let task = Task.detached(priority: .utility) {
+            var peaks = Array(repeating: Float(0), count: 360)
+            try renderMix(project, includeTail: false) { buffer, start, duration in
+                guard let channels = buffer.floatChannelData, buffer.frameLength > 0 else { return }
+                let count = buffer.frameLength
+                var offset = 0
+                while offset < Int(count) {
+                    let frame = start + Int64(offset)
+                    let bar = min(peaks.count - 1, Int(frame * Int64(peaks.count) / duration))
+                    let end = (Int64(bar + 1) * duration + Int64(peaks.count - 1)) / Int64(peaks.count)
+                    let size = max(1, min(Int(count) - offset, Int(end - frame)))
+                    for channel in 0..<Int(buffer.format.channelCount) {
+                        var peak = Float(0)
+                        vDSP_maxmgv(channels[channel].advanced(by: offset), 1, &peak, vDSP_Length(size))
+                        peaks[bar] = max(peaks[bar], peak)
+                    }
+                    offset += size
+                }
+            }
+            return peaks
+        }
+        return try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })
+    }
+
+    private static func renderMix(_ project: SongProject, includeTail: Bool,
+                                  consume: (AVAudioPCMBuffer, Int64, Int64) throws -> Void) throws {
         let instrumental = try AVAudioFile(forReading: project.instrumental)
         let voice = try project.take.map { try AVAudioFile(forReading: $0) }
         let graph = try PerformanceGraph(musicFormat: instrumental.processingFormat,
                                          voiceFormat: voice?.processingFormat, live: false)
-        guard let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2) else {
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 2) else {
             throw StudioError.message("Cannot initialize the export format.")
         }
         let engine = graph.engine
         try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 4096)
-        graph.apply(project.mix, voiceGain: project.mix.vocal)
+        graph.apply(project.mix)
         graph.music.scheduleFile(instrumental, at: nil)
         var voiceEnd = 0.0
         if let voice, let segment = VocalSegment(file: voice, project: project) {
@@ -241,63 +370,39 @@ enum StudioExport {
                 at: AVAudioTime(sampleTime: AVAudioFramePosition((segment.start * rate).rounded()), atRate: rate))
             voiceEnd = segment.start + Double(segment.frames) / rate
         }
-        let tail = voiceEnd > 0 && project.mix.preset != .original && project.mix.intensity > 0
-            ? (project.mix.preset == .cathedral ? 6.0 : 3.0) : 0
-        let end = max(Double(instrumental.length) / instrumental.processingFormat.sampleRate, voiceEnd + tail)
-        let settings: [String: Any]
-        if compressed {
-            settings = [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: format.sampleRate,
-                        AVNumberOfChannelsKey: 2, AVEncoderBitRateKey: 256_000]
-        } else {
-            settings = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: format.sampleRate,
-                        AVNumberOfChannelsKey: 2, AVLinearPCMBitDepthKey: 24,
-                        AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false]
-        }
-        let output = try AVAudioFile(forWriting: url, settings: settings)
+        let console = project.mix.console
+        let wetVocal = voiceEnd > 0 && project.mix.preset != .original && project.mix.intensity > 0 && console.vocalGain > 0
+        let vocalTail = wetVocal ? (project.mix.preset == .cathedral ? 6.0 : 3.0) : 0
+        let roomTail = console.masterRoom.wet > 0 || console.instrumentalRoom.wet > 0 ? 3.0 : 0
+        let instrumentalEnd = Double(instrumental.length) / instrumental.processingFormat.sampleRate
+        let end = includeTail
+            ? max(project.duration, instrumentalEnd, voiceEnd + vocalTail) + roomTail
+            : max(project.duration, voiceEnd)
+        let frames = max(1, AVAudioFramePosition((end * format.sampleRate).rounded(.up)))
         guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096) else {
-            throw StudioError.message("Cannot allocate the export buffer.")
+            throw StudioError.message("Cannot allocate the render buffer.")
         }
         try engine.start()
         defer { engine.stop() }
         graph.music.play()
         graph.voice?.play()
-        let frames = AVAudioFramePosition((end * format.sampleRate).rounded(.up))
+        var written: Int64 = 0
         var retries = 0
-        while engine.manualRenderingSampleTime < frames {
-            let count = AVAudioFrameCount(min(frames - engine.manualRenderingSampleTime, 4096))
+        while written < frames {
+            try Task.checkCancellation()
+            let count = AVAudioFrameCount(min(frames - written, Int64(buffer.frameCapacity)))
             let status = try engine.renderOffline(count, to: buffer)
             if status == .success && buffer.frameLength > 0 {
-                try output.write(from: buffer)
+                try consume(buffer, written, frames)
+                written += Int64(buffer.frameLength)
                 retries = 0
             } else {
                 retries += 1
                 guard status != .error, retries < 64 else {
-                    throw StudioError.message("The audio engine stopped before the export was complete.")
+                    throw StudioError.message("The audio engine stopped before the render was complete.")
                 }
             }
         }
-        guard output.length > 0 else { throw StudioError.message("The exported recording is empty.") }
     }
 
-    static func waveform(_ url: URL) async -> [Float] {
-        await Task.detached(priority: .utility) {
-            guard let file = try? AVAudioFile(forReading: url), file.length > 0,
-                  let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 4096) else { return [] }
-            var bars = Array(repeating: Float(0), count: 100)
-            do {
-                while file.framePosition < file.length {
-                    let start = file.framePosition
-                    try file.read(into: buffer, frameCount: 4096)
-                    guard let channels = buffer.floatChannelData, buffer.frameLength > 0 else { break }
-                    for frame in stride(from: 0, to: Int(buffer.frameLength), by: 4) {
-                        let bar = min(99, Int((start + Int64(frame)) * 100 / file.length))
-                        for channel in 0..<Int(buffer.format.channelCount) {
-                            bars[bar] = max(bars[bar], abs(channels[channel][frame]))
-                        }
-                    }
-                }
-            } catch { return [] }
-            return bars
-        }.value
-    }
 }
