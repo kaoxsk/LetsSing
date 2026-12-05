@@ -3,47 +3,6 @@ import Combine
 import Darwin
 import Foundation
 
-enum Microphone: String, CaseIterable, Identifiable {
-    case automatic = "Automatic"
-    case airPods = "Bluetooth microphone"
-    case iPhone = "iPhone microphone"
-    case wired = "Wired / USB"
-    var id: String { rawValue }
-}
-
-struct RouteReport {
-    var input = "Unavailable"
-    var output = "Unavailable"
-    var ports: [String] = []
-    var headphones = false
-    var inputLatency = 0.0
-    var outputLatency = 0.0
-    var bufferDuration = 0.0
-    var sampleRate = 0.0
-    var qualitySupported: Bool?
-    var qualityEnabled: Bool?
-    var estimatedRoundTrip: Double { inputLatency + outputLatency + 2 * bufferDuration }
-
-    init() {}
-
-    init(_ session: AVAudioSession) {
-        let route = session.currentRoute
-        input = route.inputs.map { "\($0.portName) (\($0.portType.rawValue))" }.joined(separator: ", ")
-        output = route.outputs.map { "\($0.portName) (\($0.portType.rawValue))" }.joined(separator: ", ")
-        ports = (route.inputs + route.outputs).map(\.uid)
-        headphones = !route.outputs.isEmpty && route.outputs.allSatisfy {
-            [.headphones, .bluetoothA2DP, .bluetoothHFP, .bluetoothLE].contains($0.portType)
-        }
-        inputLatency = session.inputLatency
-        outputLatency = session.outputLatency
-        bufferDuration = session.ioBufferDuration
-        sampleRate = session.sampleRate
-        let capability = route.inputs.first?.bluetoothMicrophoneExtension?.highQualityRecording
-        qualitySupported = capability?.isSupported
-        qualityEnabled = capability?.isEnabled
-    }
-}
-
 @MainActor
 final class Studio: ObservableObject {
     @Published var project: SongProject
@@ -52,7 +11,7 @@ final class Studio: ObservableObject {
     @Published var monitoring = false { didSet { applyMix() } }
     @Published var microphone: Microphone = .automatic
     @Published var preferredInputID: String?
-    @Published var highQuality = false
+    @Published var bluetooth: BluetoothMode = .automatic
     @Published var report = RouteReport()
     @Published var inputs: [AVAudioSessionPortDescription] = []
     @Published var routeNote: String?
@@ -138,51 +97,11 @@ final class Studio: ObservableObject {
             return
         }
 
-        let manualPort = session.availableInputs?.first { $0.uid == preferredInputID }
-        let phoneMic = manualPort?.portType == .builtInMic ||
-            (preferredInputID == nil && microphone == .iPhone)
-        var options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothA2DP]
-        if !phoneMic { options.insert(.allowBluetoothHFP) }
-
-        func activate(_ selectedOptions: AVAudioSession.CategoryOptions) throws {
-            try session.setCategory(.playAndRecord, mode: .default, options: selectedOptions)
-            try? session.setPreferredSampleRate(48_000)
-            try? session.setPreferredIOBufferDuration(0.005)
-            try session.setActive(true)
-        }
-
-        let wantsQuality = highQuality && !phoneMic
-        if wantsQuality {
-            do {
-                try activate(options.union(.bluetoothHighQualityRecording))
-            } catch {
-                try activate(options)
-                routeNote = "High-quality Bluetooth request failed. Standard Bluetooth routing is active."
-            }
-        } else {
-            try activate(options)
-        }
-
-        let available = session.availableInputs ?? []
-        let requested: AVAudioSessionPortDescription?
-        if let preferredInputID {
-            requested = available.first { $0.uid == preferredInputID }
-        } else {
-            switch microphone {
-            case .automatic: requested = nil
-            case .iPhone: requested = available.first { $0.portType == .builtInMic }
-            case .airPods: requested = available.first { $0.portType == .bluetoothHFP || $0.bluetoothMicrophoneExtension != nil }
-            case .wired: requested = available.first { [.headsetMic, .usbAudio, .lineIn].contains($0.portType) }
-            }
-        }
-        do { try session.setPreferredInput(requested) }
-        catch { routeNote = "iOS could not select the requested microphone. The active input is shown below." }
-        if requested == nil && (preferredInputID != nil || microphone != .automatic) {
-            routeNote = "The requested microphone is unavailable. The active input is shown below."
-        }
+        let result = try AudioRouting.activate(session, microphone: microphone, inputID: preferredInputID, bluetooth: bluetooth)
         refreshRoute()
-        if wantsQuality && report.qualityEnabled != true && routeNote == nil {
-            routeNote = "High-quality Bluetooth was requested. iOS reports that it is inactive on this route."
+        routeNote = result.issue
+        if result.requested && report.qualityEnabled != true && routeNote == nil {
+            routeNote = "High-quality Bluetooth was requested. iOS reports it is inactive on this route."
         }
     }
 

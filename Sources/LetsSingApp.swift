@@ -18,6 +18,7 @@ struct LibraryView: View {
     @State private var selected: SongProject?
     @State private var photosItem: PhotosPickerItem?
     @State private var choosingFile = false
+    @State private var diagnostics = false
     @State private var importing = false
     @State private var error: String?
 
@@ -64,6 +65,10 @@ struct LibraryView: View {
                 }
             }
             .navigationTitle("Let’s Sing")
+            .toolbar {
+                Button("Settings", systemImage: "gearshape") { diagnostics = true }
+            }
+            .sheet(isPresented: $diagnostics) { DiagnosticsView() }
             .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.movie]) { result in
                 switch result {
                 case .success(let url): Task { await importProject(url) }
@@ -201,7 +206,7 @@ struct StudioView: View {
         VStack(spacing: 12) {
             if !studio.waveform.isEmpty {
                 WaveformShape(bars: studio.waveform)
-                    .fill(.tint.gradient)
+                    .fill(.tint)
                     .frame(height: 52)
                     .accessibilityLabel("Recorded vocal waveform")
             }
@@ -279,8 +284,10 @@ struct StudioView: View {
                     }
                 }
                 .onChange(of: studio.preferredInputID) { _, _ in studio.changeRoute() }
-                Toggle("Try high-quality Bluetooth", isOn: $studio.highQuality)
-                    .onChange(of: studio.highQuality) { _, _ in studio.changeRoute() }
+                Picker("Bluetooth", selection: $studio.bluetooth) {
+                    ForEach(BluetoothMode.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .onChange(of: studio.bluetooth) { _, _ in studio.changeRoute() }
             }
             .disabled(studio.mode != .idle || studio.preparing)
             LabeledContent("Active input", value: studio.report.input.isEmpty ? "None" : studio.report.input)
