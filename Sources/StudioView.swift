@@ -2,10 +2,16 @@ import SwiftUI
 
 @MainActor
 struct StudioView: View {
-    private enum Track: String, CaseIterable {
-        case full = "Full Mix"
-        case instrumental = "Instrumental"
-        case vocals = "Vocals"
+    private enum Track: Int, CaseIterable {
+        case full, instrumental, vocals
+
+        var title: String {
+            switch self {
+            case .full: "Full Mix"
+            case .instrumental: "Instrumental"
+            case .vocals: "Vocals"
+            }
+        }
     }
 
     @StateObject private var studio: Studio
@@ -15,6 +21,7 @@ struct StudioView: View {
     @State private var track: Track = .full
     @State private var fullScreenMonitoring = false
     @Environment(\.scenePhase) private var scenePhase
+    @AppStorage(StudioAppearance.preferenceKey) private var accent = StudioAppearance.officialAccent
     let close: () -> Void
 
     init(project: SongProject, close: @escaping () -> Void) {
@@ -171,14 +178,14 @@ struct StudioView: View {
             DisclosureGroup("Microphone and Bluetooth", isExpanded: $showMonitoringRoutes) {
                 VStack(alignment: .leading, spacing: 9) {
                     Picker("Microphone", selection: Binding(
-                        get: { studio.monitoring.microphone }, set: studio.chooseMicrophone
+                        get: { studio.monitoring.microphone }, set: { studio.chooseMicrophone($0) }
                     )) {
                         ForEach(Microphone.allCases) { microphone in
                             Text(microphone == .automatic ? "Let iOS choose the microphone" : microphone.rawValue).tag(microphone)
                         }
                     }
                     Picker("Specific input", selection: Binding(
-                        get: { studio.monitoring.inputID ?? "" }, set: studio.chooseInput
+                        get: { studio.monitoring.inputID ?? "" }, set: { studio.chooseInput($0) }
                     )) {
                         Text("Use the microphone above").tag("")
                         ForEach(studio.inputs, id: \.uid) { port in Text(port.portName).tag(port.uid) }
@@ -187,7 +194,7 @@ struct StudioView: View {
                         }
                     }
                     Picker("Bluetooth mode requested", selection: Binding(
-                        get: { studio.monitoring.bluetooth }, set: studio.chooseBluetooth
+                        get: { studio.monitoring.bluetooth }, set: { studio.chooseBluetooth($0) }
                     )) {
                         ForEach(BluetoothMode.allCases) {
                             Text($0 == .automatic ? "Let iOS choose Bluetooth mode" : $0.rawValue).tag($0)
@@ -209,7 +216,7 @@ struct StudioView: View {
 
     @ViewBuilder private var monitoringControls: some View {
         Toggle("Hear myself while singing", isOn: Binding(
-            get: { studio.monitoring.enabled }, set: studio.setMonitoring
+            get: { studio.monitoring.enabled }, set: { studio.setMonitoring($0) }
         ))
         if studio.monitoring.enabled {
             NumericSlider("Monitor Volume", value: $studio.monitoring.volume, range: 0...0.8)
@@ -230,10 +237,10 @@ struct StudioView: View {
     private var mixer: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Mixer").font(.title3.bold())
-            Picker("Mixer section", selection: $track) {
-                ForEach(Track.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }
-            .pickerStyle(.segmented)
+            MixerSegments(items: Track.allCases.map(\.title), accent: accent, selection: Binding(
+                get: { track.rawValue }, set: { if let section = Track(rawValue: $0) { track = section } }
+            ))
+            .fixedSize(horizontal: false, vertical: true)
             switch track {
             case .full:
                 NumericSlider("Master Volume", value: $studio.project.mix.console.master)
@@ -315,6 +322,38 @@ struct StudioView: View {
             }
         }
         .disabled(studio.mode != .paused)
+    }
+}
+
+private struct MixerSegments: UIViewRepresentable {
+    let items: [String]
+    let accent: Int
+    @Binding var selection: Int
+
+    func makeCoordinator() -> Coordinator { Coordinator(selection: $selection) }
+
+    func makeUIView(context: Context) -> UISegmentedControl {
+        let control = UISegmentedControl(items: items)
+        control.accessibilityLabel = "Mixer section"
+        control.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        control.addTarget(context.coordinator, action: #selector(Coordinator.changed(_:)), for: .valueChanged)
+        return control
+    }
+
+    func updateUIView(_ uiView: UISegmentedControl, context: Context) {
+        context.coordinator.selection = $selection
+        uiView.selectedSegmentIndex = selection
+        uiView.selectedSegmentTintColor = UIColor(StudioAppearance.color(accent))
+        let brightness = ((accent >> 16 & 255) * 299 + (accent >> 8 & 255) * 587 + (accent & 255) * 114) / 1000
+        uiView.setTitleTextAttributes([.foregroundColor: brightness >= 138 ? UIColor.black : UIColor.white], for: .selected)
+    }
+
+    final class Coordinator: NSObject {
+        var selection: Binding<Int>
+        init(selection: Binding<Int>) { self.selection = selection }
+        @objc func changed(_ sender: UISegmentedControl) {
+            selection.wrappedValue = sender.selectedSegmentIndex
+        }
     }
 }
 

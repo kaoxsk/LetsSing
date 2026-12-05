@@ -178,6 +178,42 @@ final class StudioTests: XCTestCase {
         XCTAssertEqual(copy.floatChannelData![0][12], micPCM.floatChannelData![0][12], accuracy: 0.000001)
     }
 
+    func testMonitoringProtectionReducesHotPeaksWithoutMutingPlayback() throws {
+        func peak(protected: Bool) throws -> Float {
+            let engine = AVAudioEngine()
+            let source = AVAudioPlayerNode()
+            engine.attach(source)
+            let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2))
+            let path = try LiveVocalPath(engine: engine, source: source, inputFormat: format,
+                                         destination: engine.mainMixerNode, bus: 0)
+            try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 4096)
+            let signal = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8192))
+            signal.frameLength = 8192
+            let samples = try XCTUnwrap(signal.floatChannelData)
+            for i in 0..<8192 {
+                let value = Float(sin(2 * .pi * Double(i) / 96)) * 2.4
+                samples[0][i] = value
+                samples[1][i] = value
+            }
+            var mix = Mix()
+            mix.preset = .original
+            path.apply(mix, level: 0.8, protect: protected)
+            source.scheduleBuffer(signal)
+            try engine.start()
+            defer { engine.stop() }
+            source.play()
+            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096))
+            for _ in 0..<2 { XCTAssertEqual(try engine.renderOffline(4096, to: buffer), .success) }
+            let channel = try XCTUnwrap(buffer.floatChannelData).pointee
+            return (0..<Int(buffer.frameLength)).map { abs(channel[$0]) }.max() ?? 0
+        }
+        let bypassed = try peak(protected: false)
+        let limited = try peak(protected: true)
+        XCTAssertGreaterThan(bypassed, 1.1)
+        XCTAssertGreaterThan(limited, 0.1)
+        XCTAssertLessThanOrEqual(limited, 1.01)
+    }
+
     private func tone(at url: URL, compressed: Bool, sampleRate: Double, channels: AVAudioChannelCount) throws {
         let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: channels))
         let settings: [String: Any] = compressed

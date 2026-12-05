@@ -178,14 +178,12 @@ final class Studio: ObservableObject {
         applyMix()
     }
 
-    private func refreshMixOutput() {
+    private func applyMix() {
         let gain = MonitorGate.gain(requested: monitoring.enabled && (mode == .recording || mode == .paused),
                                     route: report, level: monitoring.volume)
         graph?.apply(project.mix, monitorGain: gain, monitorProtection: monitoring.antiClipping)
         monitorActive = gain > 0 && graph?.livePath != nil && graph?.engine.isRunning == true
     }
-
-    private func applyMix() { refreshMixOutput() }
 
     func mixChanged() {
         applyMix()
@@ -212,8 +210,6 @@ final class Studio: ObservableObject {
             save()
         }
     }
-
-    func checkpoint() { scheduleSave() }
 
     func playPause() {
         guard mode != .recording else { return }
