@@ -37,7 +37,7 @@ struct DiagnosticsView: View {
     private var readings: [DiagnosticReading] {
         let route = studio.report
         let rates = studio.diagnosticsRates
-        let delay = route.inputChannels > 0 && route.outputChannels > 0 ? milliseconds(route.estimatedRoundTrip) : "Unavailable"
+        let delay = route.estimatedRoundTrip.map(milliseconds) ?? "Unavailable"
         let values = [
             ("Connected audio devices", fallback(route.connected)),
             ("Active input device", fallback(route.input)),
@@ -56,7 +56,9 @@ struct DiagnosticsView: View {
             ("Input latency", route.inputChannels > 0 ? milliseconds(route.inputLatency) : "Unavailable"),
             ("Output latency", route.outputChannels > 0 ? milliseconds(route.outputLatency) : "Unavailable"),
             ("I/O buffer duration", route.sampleRate > 0 ? milliseconds(route.bufferDuration) : "Unavailable"),
-            ("Estimated round-trip latency", delay),
+            ("Estimated session round trip (input + output)", delay),
+            ("Reported processing latency", studio.processingLatency.map(milliseconds) ?? "Unavailable"),
+            ("Low Latency Monitoring", studio.monitoring.lowLatency ? "On" : "Off"),
             ("Input channels", String(route.inputChannels)),
             ("Output channels", String(route.outputChannels)),
             ("Live monitoring", studio.monitorActive ? "Active" : "Off"),
@@ -78,7 +80,7 @@ struct DiagnosticsView: View {
                 } header: {
                     Text("Active session")
                 } footer: {
-                    Text("Round-trip latency is estimated from the input, output and buffer delays reported by iOS.")
+                    Text("The estimate adds the input and output delays reported by iOS. I/O buffer duration and audio-unit processing are displayed separately. This report does not measure the acoustic delay.")
                 }
                 Section("Compare configurations") {
                     TextField("App Store account or region (optional)", text: $account)
@@ -152,7 +154,7 @@ struct DiagnosticsView: View {
         ]
         return DiagnosticSnapshot(date: now, microphone: studio.monitoring.microphone.rawValue, bluetooth: studio.monitoring.bluetooth.rawValue,
             region: region, account: account, signing: signing,
-            roundTrip: route.inputChannels > 0 && route.outputChannels > 0 ? route.estimatedRoundTrip : nil,
+            roundTrip: route.estimatedRoundTrip,
             report: (header + lines).joined(separator: "\n"))
     }
 

@@ -214,6 +214,64 @@ final class StudioTests: XCTestCase {
         XCTAssertLessThanOrEqual(limited, 1.01)
     }
 
+    func testAudioRoutePreferencesMigrateAndRemainRequested() throws {
+        let legacy = Data("""
+        {"microphone":"AirPods microphone","inputID":"old-override",
+         "bluetooth":"High Quality Recording (Experimental)","enabled":true,"volume":0.45,"protection":true}
+        """.utf8)
+        let preference = try JSONDecoder().decode(MonitoringPreferences.self, from: legacy)
+        XCTAssertEqual(preference.microphone, .airPods)
+        XCTAssertEqual(preference.bluetooth, .highQuality)
+        XCTAssertFalse(preference.lowLatency)
+        XCTAssertTrue(preference.antiClipping)
+
+        let phone = AudioRouting.categoryOptions(microphone: .iPhone, bluetooth: .highQuality)
+        XCTAssertTrue(phone.contains(.allowBluetoothA2DP))
+        XCTAssertFalse(phone.contains(.allowBluetoothHFP))
+        XCTAssertFalse(phone.contains(.bluetoothHighQualityRecording))
+        let standard = AudioRouting.categoryOptions(microphone: .airPods, bluetooth: .standard)
+        XCTAssertTrue(standard.contains(.allowBluetoothHFP))
+        XCTAssertFalse(standard.contains(.allowBluetoothA2DP))
+        let highQuality = AudioRouting.categoryOptions(microphone: .airPods, bluetooth: .highQuality)
+        XCTAssertTrue(highQuality.contains(.allowBluetoothHFP))
+        XCTAssertTrue(highQuality.contains(.bluetoothHighQualityRecording))
+        XCTAssertFalse(Microphone.airPods.matches(.builtInMic))
+        XCTAssertTrue(Microphone.airPods.matches(.bluetoothHFP))
+        XCTAssertTrue(Microphone.wired.matches(.usbAudio))
+    }
+
+    @MainActor
+    func testAudioSelectionsUpdateWhileTheSessionIsUnavailable() {
+        let previous = MonitoringPreferences.load()
+        defer { previous.save() }
+        let project = SongProject(id: UUID(), title: "Test", videoName: "Absent.mov", duration: 30, updated: Date())
+        let studio = Studio(project: project)
+        studio.chooseMicrophone(.wired)
+        studio.chooseBluetooth(.standard)
+        studio.setLowLatency(true)
+        XCTAssertEqual(studio.monitoring.microphone, .wired)
+        XCTAssertEqual(studio.monitoring.bluetooth, .standard)
+        XCTAssertTrue(studio.monitoring.lowLatency)
+        XCTAssertEqual(MonitoringPreferences.load(), studio.monitoring)
+    }
+
+    func testLatencyEstimateCountsSessionInputAndOutputOnce() throws {
+        var route = RouteReport()
+        XCTAssertNil(route.estimatedRoundTrip)
+        route.inputChannels = 1
+        route.outputChannels = 2
+        route.sampleRate = 48_000
+        route.inputLatency = 0.006
+        route.outputLatency = 0.010
+        route.bufferDuration = 0.005
+        XCTAssertEqual(try XCTUnwrap(route.estimatedRoundTrip), 0.016, accuracy: 0.000001)
+        XCTAssertEqual(MonitoringComfort(seconds: 0.010), .excellent)
+        XCTAssertEqual(MonitoringComfort(seconds: 0.020), .veryGood)
+        XCTAssertEqual(MonitoringComfort(seconds: 0.040), .noticeable)
+        XCTAssertEqual(MonitoringComfort(seconds: 0.080), .high)
+        XCTAssertEqual(MonitoringComfort(seconds: 0.081), .veryHigh)
+    }
+
     private func tone(at url: URL, compressed: Bool, sampleRate: Double, channels: AVAudioChannelCount) throws {
         let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: channels))
         let settings: [String: Any] = compressed

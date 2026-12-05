@@ -36,6 +36,10 @@ final class VocalEffects {
         delay.lowPassCutoff = 5_000
     }
 
+    var processingLatency: TimeInterval {
+        [equalizer, dynamics, delay, reverb, volume].reduce(0) { $0 + nodeLatency($1) }
+    }
+
     func apply(_ mix: Mix, volume gain: Float) {
         let sound = mix.preset.sound
         if loaded != mix.preset {
@@ -58,6 +62,11 @@ final class VocalEffects {
     }
 }
 
+private func nodeLatency(_ node: AVAudioNode) -> TimeInterval {
+    let delay = node.latency
+    return delay.isFinite && delay > 0 ? delay : 0
+}
+
 private func peakLimiter() -> AVAudioUnitEffect {
     AVAudioUnitEffect(audioComponentDescription: AudioComponentDescription(
         componentType: kAudioUnitType_Effect,
@@ -73,6 +82,10 @@ final class LiveVocalPath {
     let effects: VocalEffects
     let format: AVAudioFormat
     private let protection = peakLimiter()
+    private let converter = AVAudioMixerNode()
+    var processingLatency: TimeInterval {
+        nodeLatency(converter) + effects.processingLatency + nodeLatency(protection)
+    }
 
     init(engine: AVAudioEngine, source: AVAudioNode, inputFormat: AVAudioFormat,
          destination: AVAudioMixerNode, bus: AVAudioNodeBus) throws {
@@ -81,7 +94,6 @@ final class LiveVocalPath {
             throw StudioError.message("iOS did not provide a usable microphone format.")
         }
         format = inputFormat
-        let converter = AVAudioMixerNode()
         engine.attach(converter)
         engine.connect(source, to: converter, format: inputFormat)
         effects = VocalEffects(engine: engine, source: converter, format: stereo)
@@ -148,8 +160,17 @@ final class PerformanceGraph {
     private let instrumentalRoom = RoomEffect()
     private let masterRoom = RoomEffect()
     private let limiter = peakLimiter()
+    private let directMonitor: Bool
 
-    init(musicFormat: AVAudioFormat, voiceFormat: AVAudioFormat?, live: Bool) throws {
+    var monitorProcessingLatency: TimeInterval? {
+        guard engine.isRunning, let path = livePath else { return nil }
+        if directMonitor { return path.processingLatency }
+        return path.processingLatency + nodeLatency(sum) + nodeLatency(masterRoom.unit) + nodeLatency(limiter)
+    }
+
+    init(musicFormat: AVAudioFormat, voiceFormat: AVAudioFormat?, live: Bool,
+         lowLatencyMonitor: Bool = false) throws {
+        directMonitor = live && lowLatencyMonitor
         for node in [music, musicGain, sum, instrumentalRoom.unit, masterRoom.unit, limiter] as [AVAudioNode] {
             engine.attach(node)
         }
@@ -163,7 +184,7 @@ final class PerformanceGraph {
         if live {
             let input = engine.inputNode
             let path = try LiveVocalPath(engine: engine, source: input, inputFormat: input.outputFormat(forBus: 0),
-                                         destination: sum, bus: 1)
+                                         destination: directMonitor ? engine.mainMixerNode : sum, bus: 1)
             livePath = path
             effects = path.effects
             voice = nil
@@ -185,7 +206,7 @@ final class PerformanceGraph {
         }
         engine.connect(sum, to: masterRoom.unit, format: stereo)
         engine.connect(masterRoom.unit, to: limiter, format: stereo)
-        engine.connect(limiter, to: engine.mainMixerNode, format: stereo)
+        engine.connect(limiter, to: engine.mainMixerNode, fromBus: 0, toBus: 0, format: stereo)
     }
 
     func apply(_ mix: Mix, monitorGain: Float? = nil, monitorProtection: Bool = false) {

@@ -48,6 +48,7 @@ struct StudioView: View {
                     liveMonitoring
                     mixer
                     if studio.project.take != nil { editing }
+                    monitoringLatency
                 }
                 .padding()
             }
@@ -177,42 +178,108 @@ struct StudioView: View {
             }
             monitoringControls
             DisclosureGroup("Microphone and Bluetooth", isExpanded: $showMonitoringRoutes) {
-                VStack(alignment: .leading, spacing: 9) {
-                    Picker("Microphone", selection: Binding(
-                        get: { studio.monitoring.microphone }, set: { studio.chooseMicrophone($0) }
-                    )) {
-                        ForEach(Microphone.allCases) { microphone in
-                            Text(microphone == .automatic ? "Let iOS choose the microphone" : microphone.rawValue).tag(microphone)
-                        }
+                VStack(alignment: .leading, spacing: 12) {
+                    routeMenu("Microphone requested", options: Microphone.allCases, selection: studio.monitoring.microphone) {
+                        studio.chooseMicrophone($0)
                     }
-                    Picker("Specific input", selection: Binding(
-                        get: { studio.monitoring.inputID ?? "" }, set: { studio.chooseInput($0) }
-                    )) {
-                        Text("Use the microphone above").tag("")
-                        ForEach(studio.inputs, id: \.uid) { port in Text(port.portName).tag(port.uid) }
-                        if let selected = studio.monitoring.inputID, !studio.inputs.contains(where: { $0.uid == selected }) {
-                            Text("Previously selected input unavailable").tag(selected)
-                        }
+                    routeMenu("Bluetooth mode requested", options: BluetoothMode.allCases, selection: studio.monitoring.bluetooth) {
+                        studio.chooseBluetooth($0)
                     }
-                    Picker("Bluetooth mode requested", selection: Binding(
-                        get: { studio.monitoring.bluetooth }, set: { studio.chooseBluetooth($0) }
-                    )) {
-                        ForEach(BluetoothMode.allCases) {
-                            Text($0 == .automatic ? "Let iOS choose Bluetooth mode" : $0.rawValue).tag($0)
-                        }
+                    Toggle("Low Latency Monitoring", isOn: Binding(
+                        get: { studio.monitoring.lowLatency }, set: { studio.setLowLatency($0) }
+                    ))
+                    if studio.monitoring.lowLatency {
+                        Text("Requests a shorter I/O buffer and sends the processed mic directly to the headphone mix. The master room and mix limiter still apply to the accompaniment.")
+                            .font(.footnote).foregroundStyle(.secondary)
                     }
                 }
-                .disabled(studio.mode != .paused || studio.preparing)
+                .disabled(!studio.canChangeRoute)
                 .padding(.top, 8)
+                if studio.mode == .recording {
+                    Text("Stop recording to change the microphone, Bluetooth mode or latency profile.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
                 LabeledContent("Active Bluetooth mode", value: studio.activeBluetooth)
                 LabeledContent("Active input", value: studio.report.input.isEmpty ? "None" : studio.report.input)
                 LabeledContent("Active output", value: studio.report.output.isEmpty ? "None" : studio.report.output)
+                LabeledContent("Sample rate", value: studio.report.sampleRate > 0 ? "\(Int(studio.report.sampleRate.rounded())) Hz" : "Unavailable")
+                LabeledContent("HQ requested", value: studio.monitoring.bluetooth == .highQuality ? "Yes" : "No")
+                LabeledContent("HQ supported", value: availability(studio.report.qualitySupported))
+                LabeledContent("HQ enabled", value: availability(studio.report.qualityEnabled))
                 if let note = studio.routeNote { Text(note).font(.footnote).foregroundStyle(.secondary) }
                 Button("Latency and Bluetooth Diagnostics", systemImage: "waveform.path") { diagnostics = true }
                     .font(.footnote)
             }
             .font(.subheadline)
         }
+    }
+
+    private func routeMenu<Option: RawRepresentable & Identifiable & Equatable>(
+        _ title: String, options: [Option], selection: Option, choose: @escaping (Option) -> Void
+    ) -> some View where Option.RawValue == String {
+        Menu {
+            ForEach(options) { option in
+                Button {
+                    choose(option)
+                } label: {
+                    if selection == option { Label(option.rawValue, systemImage: "checkmark") }
+                    else { Text(option.rawValue) }
+                }
+            }
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(title).foregroundStyle(.primary)
+                Spacer()
+                Text(selection.rawValue).multilineTextAlignment(.trailing)
+                Image(systemName: "chevron.up.chevron.down").font(.caption2)
+            }
+        }
+        .accessibilityLabel(title)
+        .accessibilityValue(selection.rawValue)
+    }
+
+    private func availability(_ value: Bool?) -> String {
+        value.map { $0 ? "Yes" : "No" } ?? "Not reported"
+    }
+
+    private var monitoringLatency: some View {
+        let route = studio.report
+        let estimate = route.estimatedRoundTrip
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Text("Monitoring Latency").font(.title3.bold())
+                Spacer()
+                Button("Audio diagnostics", systemImage: "info.circle") { diagnostics = true }
+                    .labelStyle(.iconOnly)
+            }
+            if let estimate {
+                let comfort = MonitoringComfort(seconds: estimate)
+                Gauge(value: min(100, estimate * 1_000), in: 0...100) {
+                    Text("Estimated round trip")
+                } currentValueLabel: {
+                    Text(milliseconds(estimate) + " · " + comfort.rawValue).monospacedDigit()
+                }
+                .gaugeStyle(.linearCapacity)
+            } else {
+                LabeledContent("Estimated round trip", value: "Unavailable")
+            }
+            LabeledContent("Input latency", value: milliseconds(route.inputChannels > 0 ? route.inputLatency : nil))
+            LabeledContent("Output latency", value: milliseconds(route.outputChannels > 0 ? route.outputLatency : nil))
+            LabeledContent("I/O buffer duration", value: milliseconds(route.bufferDuration > 0 ? route.bufferDuration : nil))
+            LabeledContent("Reported processing latency", value: milliseconds(studio.processingLatency))
+            LabeledContent("Active input", value: route.input.isEmpty ? "None" : route.input)
+            LabeledContent("Active output", value: route.output.isEmpty ? "None" : route.output)
+            LabeledContent("Active Bluetooth mode", value: studio.activeBluetooth)
+            Text("The gauge adds iOS’s reported input and output delays. The I/O cycle and reported audio-unit processing are shown separately. Bluetooth transport and acoustic delay can differ. The comfort labels are guidance for singing.")
+                .font(.footnote).foregroundStyle(.secondary)
+            Text("Moving a recorded take changes its alignment during playback and export.")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+        .font(.subheadline)
+    }
+
+    private func milliseconds(_ seconds: TimeInterval?) -> String {
+        seconds.map { String(format: "%.1f ms", $0 * 1_000) } ?? "Unavailable"
     }
 
     @ViewBuilder private var monitoringControls: some View {

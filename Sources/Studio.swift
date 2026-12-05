@@ -26,8 +26,8 @@ final class Studio: ObservableObject {
     @Published private(set) var mode: Mode = .paused
     @Published var monitoring = MonitoringPreferences.load() { didSet { monitoring.save(); applyMix() } }
     @Published private(set) var report = RouteReport()
-    @Published private(set) var inputs: [AVAudioSessionPortDescription] = []
     @Published private(set) var routeNote: String?
+    @Published private(set) var processingLatency: TimeInterval?
     @Published var error: String?
     @Published private(set) var waveform: [Float] = []
     @Published private(set) var waveformUpdating = false
@@ -53,6 +53,9 @@ final class Studio: ObservableObject {
     private var timer: Timer?
     private var waveformJob: Task<Void, Never>?
     private var saveJob: Task<Void, Never>?
+    private var routeJob: Task<Void, Never>?
+    private var configurationIssue: String?
+    private var microphoneIssue: String?
     private var isOpen = false
     private var inForeground = true
     private var microphoneGranted = false
@@ -76,7 +79,9 @@ final class Studio: ObservableObject {
     }
 
     var activeBluetooth: String {
-        if report.qualityEnabled == true { return "High Quality Recording · " + report.bluetoothProfile }
+        if report.qualityEnabled == true {
+            return report.bluetoothProfile.isEmpty ? "High Quality Recording" : "High Quality Recording · " + report.bluetoothProfile
+        }
         if !report.bluetoothProfile.isEmpty { return report.bluetoothProfile }
         return "No Bluetooth profile reported"
     }
@@ -102,7 +107,8 @@ final class Studio: ObservableObject {
         }
         guard isOpen else { return }
         do {
-            try configureSession(inputRequired: microphoneGranted)
+            try configureSession()
+            await settleRoute()
             warmMonitorIfRequested()
         } catch { self.error = error.localizedDescription }
     }
@@ -111,6 +117,7 @@ final class Studio: ObservableObject {
         isOpen = false
         waveformJob?.cancel()
         saveJob?.cancel()
+        routeJob?.cancel()
         suspend()
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
         observers.removeAll()
@@ -121,7 +128,10 @@ final class Studio: ObservableObject {
     func setForeground(_ active: Bool) {
         inForeground = active
         if active { warmMonitorIfRequested() }
-        else { suspend() }
+        else {
+            routeJob?.cancel()
+            suspend()
+        }
     }
 
     private func suspend() {
@@ -131,62 +141,110 @@ final class Studio: ObservableObject {
         save()
     }
 
-    func changeRoute() {
-        guard mode == .paused, !preparing else { return }
-        disposeGraph()
-        do {
-            try configureSession(inputRequired: microphoneGranted)
-            warmMonitorIfRequested()
-        } catch { self.error = error.localizedDescription }
+    var canChangeRoute: Bool {
+        mode != .recording && !preparing && !exporting && resumeAfterScrub == nil
     }
 
     func chooseMicrophone(_ choice: Microphone) {
+        guard canChangeRoute else { return }
         monitoring.microphone = choice
-        monitoring.inputID = nil
-        changeRoute()
-    }
-
-    func chooseInput(_ id: String) {
-        monitoring.inputID = id.isEmpty ? nil : id
         changeRoute()
     }
 
     func chooseBluetooth(_ choice: BluetoothMode) {
+        guard canChangeRoute else { return }
         monitoring.bluetooth = choice
         changeRoute()
+    }
+
+    func setLowLatency(_ enabled: Bool) {
+        guard canChangeRoute else { return }
+        monitoring.lowLatency = enabled
+        changeRoute()
+    }
+
+    private func changeRoute() {
+        guard isOpen, inForeground else { return }
+        let resume = mode == .playing
+        if resume { finishCurrent(rewarm: false) }
+        disposeGraph()
+        preparing = true
+        routeJob = Task {
+            defer { preparing = false }
+            do {
+                try configureSession(reconfigure: true)
+                await settleRoute()
+                guard !Task.isCancelled, isOpen, inForeground else { return }
+                preparing = false
+                if resume { start(recording: false) }
+                else { warmMonitorIfRequested() }
+            } catch {
+                routeNote = AudioRouting.describe(error)
+            }
+        }
     }
 
     func setMonitoring(_ enabled: Bool) {
         monitoring.enabled = enabled
         if mode == .paused {
             if enabled {
-                if !primed && microphoneGranted && inForeground {
-                    do { try configureSession(inputRequired: true) }
-                    catch { self.error = error.localizedDescription }
+                if !primed && microphoneGranted && inForeground && canChangeRoute {
+                    changeRoute()
+                } else {
+                    warmMonitorIfRequested()
                 }
-                warmMonitorIfRequested()
             } else { disposeGraph() }
         }
     }
 
-    private func configureSession(inputRequired: Bool) throws {
+    private func configureSession(reconfigure: Bool = false) throws {
         primed = false
-        routeNote = nil
-        if !inputRequired {
+        configurationIssue = nil
+        microphoneIssue = nil
+        if !microphoneGranted {
             try session.setCategory(.playback, mode: .default)
             try session.setActive(true)
         } else {
-            let result = try AudioRouting.activate(session, microphone: monitoring.microphone,
-                                                   inputID: monitoring.inputID, bluetooth: monitoring.bluetooth)
-            routeNote = result.issue
+            configurationIssue = try AudioRouting.activate(session, preferences: monitoring, reconfigure: reconfigure)
+            applyPreferredMicrophone()
         }
         primed = true
         refreshRoute()
     }
 
+    private func applyPreferredMicrophone() {
+        guard microphoneGranted else { return }
+        do { microphoneIssue = try AudioRouting.preferMicrophone(monitoring.microphone, in: session) }
+        catch { microphoneIssue = "iOS rejected the microphone preference: \(AudioRouting.describe(error))." }
+    }
+
+    private func settleRoute() async {
+        // Some Bluetooth inputs become available just after the category change.
+        try? await Task.sleep(for: .milliseconds(300))
+        guard !Task.isCancelled, isOpen, inForeground, mode != .recording else { return }
+        if !RouteReport(session, requestedMicrophone: monitoring.microphone).microphoneMatches {
+            applyPreferredMicrophone()
+        }
+        refreshRoute()
+    }
+
     private func refreshRoute() {
-        report = RouteReport(session)
-        inputs = session.availableInputs ?? []
+        report = RouteReport(session, requestedMicrophone: monitoring.microphone)
+        var notes = [configurationIssue].compactMap { $0 }
+        if microphoneGranted && !report.microphoneMatches && monitoring.microphone != .automatic {
+            notes.append(microphoneIssue ?? "iOS is using a different input from the one requested.")
+        } else if !microphoneGranted && (monitoring.microphone != .automatic || monitoring.bluetooth == .highQuality) {
+            notes.append("Microphone access is required to apply recording preferences.")
+        }
+        if monitoring.bluetooth == .highQuality && report.qualityEnabled != true && configurationIssue == nil && microphoneGranted {
+            notes.append(report.qualitySupported == false
+                ? "The current input reports that it does not support HQ."
+                : "iOS has not enabled HQ on the active input. The reported route is in use.")
+        }
+        if monitoring.lowLatency && report.bufferDuration > 0.003 {
+            notes.append("iOS retained a longer I/O buffer on this route.")
+        }
+        routeNote = notes.isEmpty ? nil : notes.joined(separator: " ")
         applyMix()
     }
 
@@ -195,6 +253,7 @@ final class Studio: ObservableObject {
                                     route: report, level: monitoring.volume)
         graph?.apply(project.mix, monitorGain: gain, monitorProtection: monitoring.antiClipping)
         monitorActive = gain > 0 && graph?.livePath != nil && graph?.engine.isRunning == true
+        processingLatency = graph?.monitorProcessingLatency
     }
 
     func mixChanged() {
@@ -293,7 +352,8 @@ final class Studio: ObservableObject {
     }
 
     private func buildGraph(music: AVAudioFile, voice: AVAudioFile?, live: Bool) throws -> PerformanceGraph {
-        let graph = try PerformanceGraph(musicFormat: music.processingFormat, voiceFormat: voice?.processingFormat, live: live)
+        let graph = try PerformanceGraph(musicFormat: music.processingFormat, voiceFormat: voice?.processingFormat,
+                                         live: live, lowLatencyMonitor: monitoring.lowLatency)
         let mixer = graph.engine.mainMixerNode
         mixer.installTap(onBus: 0, bufferSize: 1024, format: nil) { [outputMeter] buffer, _ in
             outputMeter.update(buffer)
@@ -327,7 +387,7 @@ final class Studio: ObservableObject {
             // A warm monitoring/recording graph already owns the configured playAndRecord route.
             // Reapply session preferences only if it was never prepared or after an interruption.
             if !primed || (recording && session.category != .playAndRecord) {
-                try configureSession(inputRequired: microphoneGranted)
+                try configureSession()
             }
             refreshRoute()
             let graph: PerformanceGraph
@@ -462,6 +522,7 @@ final class Studio: ObservableObject {
         takeFile = nil
         clock = nil
         monitorActive = false
+        processingLatency = nil
         outputLevel = -60
     }
 
@@ -487,6 +548,7 @@ final class Studio: ObservableObject {
             MainActor.assumeIsolated {
                 guard let self, self.isOpen else { return }
                 self.refreshRoute()
+                if self.preparing { return }
                 if self.graph != nil && (self.graphPorts != self.report.ports || self.graphRate != self.report.sampleRate) {
                     self.finishCurrent(rewarm: false)
                     self.disposeGraph()
