@@ -73,7 +73,8 @@ struct StudioView: View {
         }
         .onChange(of: studio.project.mix) { _, _ in studio.mixChanged() }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background { studio.suspend() }
+            if phase == .background { studio.setForeground(false) }
+            else if phase == .active { studio.setForeground(true) }
         }
         .fullScreenCover(isPresented: $fullScreen) {
             ZStack(alignment: .topTrailing) {

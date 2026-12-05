@@ -54,6 +54,7 @@ final class Studio: ObservableObject {
     private var waveformJob: Task<Void, Never>?
     private var saveJob: Task<Void, Never>?
     private var isOpen = false
+    private var inForeground = true
     private var microphoneGranted = false
     private var primed = false
     private var resumeAfterScrub: Bool?
@@ -117,7 +118,13 @@ final class Studio: ObservableObject {
         primed = false
     }
 
-    func suspend() {
+    func setForeground(_ active: Bool) {
+        inForeground = active
+        if active { warmMonitorIfRequested() }
+        else { suspend() }
+    }
+
+    private func suspend() {
         resumeAfterScrub = nil
         finishCurrent(rewarm: false)
         disposeGraph()
@@ -152,8 +159,13 @@ final class Studio: ObservableObject {
     func setMonitoring(_ enabled: Bool) {
         monitoring.enabled = enabled
         if mode == .paused {
-            if enabled { warmMonitorIfRequested() }
-            else { disposeGraph() }
+            if enabled {
+                if !primed && microphoneGranted && inForeground {
+                    do { try configureSession(inputRequired: true) }
+                    catch { self.error = error.localizedDescription }
+                }
+                warmMonitorIfRequested()
+            } else { disposeGraph() }
         }
     }
 
@@ -266,7 +278,7 @@ final class Studio: ObservableObject {
     }
 
     private func warmMonitorIfRequested() {
-        guard isOpen, primed, mode == .paused, microphoneGranted, monitoring.enabled, report.headphones,
+        guard isOpen, inForeground, primed, mode == .paused, microphoneGranted, monitoring.enabled, report.headphones,
               graph == nil, !exporting, resumeAfterScrub == nil else { return }
         do {
             let music = try AVAudioFile(forReading: project.instrumental)
@@ -307,8 +319,10 @@ final class Studio: ObservableObject {
                 return
             }
         }
-        waveformJob?.cancel()
-        waveformUpdating = false
+        if recording {
+            waveformJob?.cancel()
+            waveformUpdating = false
+        }
         do {
             // A warm monitoring/recording graph already owns the configured playAndRecord route.
             // Reapply session preferences only if it was never prepared or after an interruption.
