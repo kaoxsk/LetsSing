@@ -44,7 +44,7 @@ struct StudioView: View {
                 }
                 .padding()
             }
-            .background(.black.ignoresSafeArea())
+            .background { Color.black.ignoresSafeArea() }
             .navigationTitle(studio.project.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
