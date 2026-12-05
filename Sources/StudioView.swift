@@ -189,7 +189,7 @@ struct StudioView: View {
                         get: { studio.monitoring.lowLatency }, set: { studio.setLowLatency($0) }
                     ))
                     if studio.monitoring.lowLatency {
-                        Text("Requests a shorter I/O buffer and sends the processed mic directly to the headphone mix. The master room and mix limiter still apply to the accompaniment.")
+                        Text("Requests a shorter I/O buffer and routes the mic around the master room. Vocal effects and the protection switches remain available.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                 }

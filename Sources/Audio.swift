@@ -160,17 +160,17 @@ final class PerformanceGraph {
     private let instrumentalRoom = RoomEffect()
     private let masterRoom = RoomEffect()
     private let limiter = peakLimiter()
-    private let directMonitor: Bool
+    private let postRoomMix: AVAudioMixerNode?
 
     var monitorProcessingLatency: TimeInterval? {
         guard engine.isRunning, let path = livePath else { return nil }
-        if directMonitor { return path.processingLatency }
-        return path.processingLatency + nodeLatency(sum) + nodeLatency(masterRoom.unit) + nodeLatency(limiter)
+        let pathToLimiter = postRoomMix.map(nodeLatency) ?? (nodeLatency(sum) + nodeLatency(masterRoom.unit))
+        return path.processingLatency + pathToLimiter + nodeLatency(limiter)
     }
 
     init(musicFormat: AVAudioFormat, voiceFormat: AVAudioFormat?, live: Bool,
          lowLatencyMonitor: Bool = false) throws {
-        directMonitor = live && lowLatencyMonitor
+        postRoomMix = live && lowLatencyMonitor ? AVAudioMixerNode() : nil
         for node in [music, musicGain, sum, instrumentalRoom.unit, masterRoom.unit, limiter] as [AVAudioNode] {
             engine.attach(node)
         }
@@ -181,10 +181,19 @@ final class PerformanceGraph {
         engine.connect(music, to: musicGain, format: musicFormat)
         engine.connect(musicGain, to: instrumentalRoom.unit, format: stereo)
         engine.connect(instrumentalRoom.unit, to: sum, fromBus: 0, toBus: 0, format: stereo)
+        engine.connect(sum, to: masterRoom.unit, format: stereo)
+        if let postRoomMix {
+            engine.attach(postRoomMix)
+            engine.connect(masterRoom.unit, to: postRoomMix, fromBus: 0, toBus: 0, format: stereo)
+            engine.connect(postRoomMix, to: limiter, format: stereo)
+        } else {
+            engine.connect(masterRoom.unit, to: limiter, format: stereo)
+        }
+        engine.connect(limiter, to: engine.mainMixerNode, fromBus: 0, toBus: 0, format: stereo)
         if live {
             let input = engine.inputNode
             let path = try LiveVocalPath(engine: engine, source: input, inputFormat: input.outputFormat(forBus: 0),
-                                         destination: directMonitor ? engine.mainMixerNode : sum, bus: 1)
+                                         destination: postRoomMix ?? sum, bus: 1)
             livePath = path
             effects = path.effects
             voice = nil
@@ -204,9 +213,7 @@ final class PerformanceGraph {
             effects = nil
             livePath = nil
         }
-        engine.connect(sum, to: masterRoom.unit, format: stereo)
-        engine.connect(masterRoom.unit, to: limiter, format: stereo)
-        engine.connect(limiter, to: engine.mainMixerNode, fromBus: 0, toBus: 0, format: stereo)
+
     }
 
     func apply(_ mix: Mix, monitorGain: Float? = nil, monitorProtection: Bool = false) {
