@@ -17,7 +17,7 @@ struct DiagnosticSnapshot: Codable, Identifiable {
     let region: String
     let account: String
     let signing: String
-    let roundTrip: Double
+    let roundTrip: Double?
     let report: String
 }
 
@@ -61,6 +61,7 @@ final class AudioDiagnostics: ObservableObject {
     private let session = AVAudioSession.sharedInstance()
     private let meter = LevelMeter()
     private var engine: AVAudioEngine?
+    private var probe: AVAudioEngine?
     private var dsp: VocalEffects?
     private var taps = false
     private var observations: [any NSObjectProtocol] = []
@@ -73,7 +74,7 @@ final class AudioDiagnostics: ObservableObject {
     var region: String { locale.region?.identifier ?? "Unavailable" }
 
     var readings: [DiagnosticReading] {
-        let delay = route.sampleRate > 0 ? milliseconds(route.estimatedRoundTrip) : "Unavailable"
+        let delay = route.inputChannels > 0 && route.outputChannels > 0 ? milliseconds(route.estimatedRoundTrip) : "Unavailable"
         let active = monitoring && running && route.headphones
         return [
             row("Connected audio devices", fallback(route.connected)),
@@ -106,6 +107,7 @@ final class AudioDiagnostics: ObservableObject {
     func open() {
         guard !opened else { return }
         opened = true
+        probe = AVAudioEngine()
         enableNotifications()
         inputAllowed = AVAudioApplication.shared.recordPermission == .granted
         configure()
@@ -127,6 +129,7 @@ final class AudioDiagnostics: ObservableObject {
         timer = nil
         for observation in observations { NotificationCenter.default.removeObserver(observation) }
         observations.removeAll()
+        probe = nil
         try? session.setActive(false, options: .notifyOthersOnDeactivation)
     }
 
@@ -155,7 +158,12 @@ final class AudioDiagnostics: ObservableObject {
         do {
             try session.setPreferredInput(nil)
             try session.setActive(false, options: .notifyOthersOnDeactivation)
-        } catch { issue = describe(error) }
+        } catch {
+            let resetError = describe(error)
+            configure()
+            issue = [resetError, issue].compactMap { $0 }.joined(separator: " ")
+            return
+        }
         configure()
     }
 
@@ -202,7 +210,7 @@ final class AudioDiagnostics: ObservableObject {
             stop()
             issue = "Audio route changed. Start the microphone test again on the current route."
         }
-        let audioEngine = engine ?? AVAudioEngine()
+        guard let audioEngine = engine ?? probe else { return }
         let currentInput = inputAllowed && current.inputChannels > 0
             ? audioEngine.inputNode.outputFormat(forBus: 0).sampleRate : 0
         let currentOutput = current.outputChannels > 0 ? audioEngine.outputNode.inputFormat(forBus: 0).sampleRate : 0
@@ -287,7 +295,9 @@ final class AudioDiagnostics: ObservableObject {
         ]
         let report = (header + lines + ["Round-trip latency is a session estimate, not an acoustic measurement."]).joined(separator: "\n")
         return DiagnosticSnapshot(date: now, microphone: microphone.rawValue, bluetooth: bluetooth.rawValue,
-            region: region, account: account, signing: signing, roundTrip: route.estimatedRoundTrip, report: report)
+            region: region, account: account, signing: signing,
+            roundTrip: route.inputChannels > 0 && route.outputChannels > 0 ? route.estimatedRoundTrip : nil,
+            report: report)
     }
 
     private func fallback(_ value: String) -> String { value.isEmpty ? "Unavailable" : value }
@@ -392,6 +402,14 @@ struct DiagnosticsView: View {
                                     Text(record.date.formatted(date: .abbreviated, time: .shortened))
                                     Text("\(record.microphone) · \(record.bluetooth) · \(record.region)")
                                         .font(.caption).foregroundStyle(.secondary)
+                                    if let time = record.roundTrip {
+                                        Text("Estimated round trip: \(time * 1000, specifier: "%.1f") ms")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    let context = [record.account, record.signing].filter { !$0.isEmpty }
+                                    if !context.isEmpty {
+                                        Text(context.joined(separator: " · ")).font(.caption2).foregroundStyle(.secondary)
+                                    }
                                 }
                             }
                         }

@@ -160,7 +160,11 @@ final class Capture {
         }
         let hostTime = time.isHostTimeValid ? time.hostTime : nil
         queue.async {
-            if self.firstHostTime == nil { self.firstHostTime = hostTime }
+            if self.firstHostTime == nil, let hostTime {
+                let elapsed = Double(self.file?.length ?? 0) / copy.format.sampleRate
+                let before = AVAudioTime.hostTime(forSeconds: elapsed)
+                self.firstHostTime = hostTime > before ? hostTime - before : nil
+            }
             do { try self.file?.write(from: copy) } catch { self.failure = error }
             self.lock.lock()
             self.free.append(copy)

@@ -45,6 +45,16 @@ struct Mix: Codable, Equatable {
     var trimEnd: Double = 0
 }
 
+struct VocalTake: Codable, Equatable, Identifiable {
+    let name: String
+    let alignment: Double
+    let date: Date
+    var adjustment: Double = 0
+    var trimStart: Double = 0
+    var trimEnd: Double = 0
+    var id: String { name }
+}
+
 struct SongProject: Identifiable, Codable, Equatable {
     let id: UUID
     let title: String
@@ -53,6 +63,7 @@ struct SongProject: Identifiable, Codable, Equatable {
     var updated: Date
     var takeName: String?
     var takeOffset: Double?
+    var takes: [VocalTake]?
     var mix = Mix()
 
     var folder: URL { ProjectStore.root.appendingPathComponent(id.uuidString, isDirectory: true) }
@@ -60,6 +71,36 @@ struct SongProject: Identifiable, Codable, Equatable {
     var instrumental: URL { folder.appendingPathComponent("Instrumental.m4a") }
     var thumbnail: URL { folder.appendingPathComponent("Cover.jpg") }
     var take: URL? { takeName.map { folder.appendingPathComponent($0) } }
+    var availableTakes: [VocalTake] {
+        if let takes { return takes }
+        guard let takeName else { return [] }
+        return [VocalTake(name: takeName, alignment: takeOffset ?? 0, date: updated,
+                          adjustment: mix.offset, trimStart: mix.trimStart, trimEnd: mix.trimEnd)]
+    }
+
+    mutating func keepTakeEdits() {
+        var items = availableTakes
+        guard let index = items.firstIndex(where: { $0.name == takeName }) else { return }
+        items[index].adjustment = mix.offset
+        items[index].trimStart = mix.trimStart
+        items[index].trimEnd = mix.trimEnd
+        takes = items
+    }
+
+    mutating func select(_ take: VocalTake) {
+        keepTakeEdits()
+        takeName = take.name
+        takeOffset = take.alignment
+        mix.offset = take.adjustment
+        mix.trimStart = take.trimStart
+        mix.trimEnd = take.trimEnd
+    }
+
+    mutating func add(_ take: VocalTake) {
+        keepTakeEdits()
+        takes = [take] + availableTakes
+        select(take)
+    }
 }
 
 enum StudioError: LocalizedError {

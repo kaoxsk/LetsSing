@@ -122,6 +122,7 @@ final class Studio: ObservableObject {
     }
 
     func save() {
+        project.keepTakeEdits()
         project.updated = Date()
         do { try ProjectStore.save(project) }
         catch { self.error = error.localizedDescription }
@@ -209,18 +210,14 @@ final class Studio: ObservableObject {
         do {
             let first = try writer.finish()
             guard origin > 0 else { throw StudioError.message("The instrumental did not start.") }
-            let previousTake = project.take
+            let alignment = timelineStart + AVAudioTime.seconds(forHostTime: first) - AVAudioTime.seconds(forHostTime: origin)
             var saved = project
-            saved.takeOffset = timelineStart + AVAudioTime.seconds(forHostTime: first) - AVAudioTime.seconds(forHostTime: origin)
-            saved.takeName = writer.url.lastPathComponent
-            saved.mix.trimStart = 0
-            saved.mix.trimEnd = 0
+            saved.add(VocalTake(name: writer.url.lastPathComponent, alignment: alignment, date: Date()))
             saved.updated = Date()
             try ProjectStore.save(saved)
             project = saved
             position = timelineStart
             seek(position)
-            if let previousTake { try? FileManager.default.removeItem(at: previousTake) }
             Task { await loadWaveform() }
         } catch {
             try? FileManager.default.removeItem(at: writer.url)
@@ -281,6 +278,14 @@ final class Studio: ObservableObject {
                 self.routeNote = "Audio hardware changed. Start again to use the new configuration."
             }
         })
+    }
+
+    func selectTake(_ take: VocalTake) {
+        guard mode == .idle, take.name != project.takeName else { return }
+        project.select(take)
+        shareURL = nil
+        save()
+        Task { await loadWaveform() }
     }
 
     private func loadWaveform() async {

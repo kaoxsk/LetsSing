@@ -32,8 +32,20 @@ targets:
         NSPhotoLibraryUsageDescription: "Choose a karaoke video to import into your local library."
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
+  LetsSingTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [Tests]
+    dependencies:
+      - target: LetsSing
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.kaoxsk.letssing.tests
 schemes:
   LetsSing:
     build:
       targets:
         LetsSing: all
+    test:
+      targets: [LetsSingTests]

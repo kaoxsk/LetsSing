@@ -119,7 +119,6 @@ struct LibraryView: View {
 struct StudioView: View {
     @StateObject private var studio: Studio
     @State private var fullScreen = false
-    @State private var confirmTake = false
     @Environment(\.scenePhase) private var scenePhase
     let close: () -> Void
 
@@ -194,9 +193,6 @@ struct StudioView: View {
             }
             .preferredColorScheme(.dark)
         }
-        .confirmationDialog("Replace the previous vocal take?", isPresented: $confirmTake, titleVisibility: .visible) {
-            Button("Record a new take", role: .destructive) { studio.start(.recording) }
-        } message: { Text("The previous take is kept until the new one is saved.") }
         .alert("Studio", isPresented: Binding(get: { studio.error != nil }, set: { if !$0 { studio.error = nil } })) {
             Button("OK") { studio.error = nil }
         } message: { Text(studio.error ?? "") }
@@ -225,8 +221,7 @@ struct StudioView: View {
                     Button("Instrumental", systemImage: "play.fill") { studio.start(.instrumental) }
                         .buttonStyle(.bordered)
                     Button("Record", systemImage: "mic.fill") {
-                        if studio.project.take == nil { studio.start(.recording) }
-                        else { confirmTake = true }
+                        studio.start(.recording)
                     }
                     .buttonStyle(.borderedProminent)
                     if studio.project.take != nil {
@@ -313,6 +308,19 @@ struct StudioView: View {
     private var editing: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Edit take").font(.title2.bold())
+            if studio.project.availableTakes.count > 1 {
+                Picker("Recording", selection: Binding(
+                    get: { studio.project.takeName ?? "" },
+                    set: { name in
+                        if let take = studio.project.availableTakes.first(where: { $0.name == name }) {
+                            studio.selectTake(take)
+                        }
+                    })) {
+                    ForEach(studio.project.availableTakes) { take in
+                        Text(take.date.formatted(date: .abbreviated, time: .standard)).tag(take.name)
+                    }
+                }
+            }
             LabeledContent("Vocal offset", value: milliseconds(studio.project.mix.offset))
             Slider(value: $studio.project.mix.offset, in: -1...1, step: 0.005)
                 .accessibilityLabel("Vocal offset")
