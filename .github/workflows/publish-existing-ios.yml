@@ -1,0 +1,51 @@
+name: Publish existing latest iOS IPA and clean older iOS artifacts
+on:
+  push:
+    branches: ['maintenance/latest-ios-release']
+    paths: ['.github/workflows/publish-existing-ios.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: publish-existing-ios
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_RUN: '47574775587'
+      SOURCE_ARTIFACT: '15955527980'
+      SOURCE_SHA: 'f79424debc0520492d0952cf2130c8ec4a85b217'
+      ARTIFACT_NAME: 'LetsSing-Studio-2.1-IPA'
+      IPA_NAME: 'LetsSing.ipa'
+      RELEASE_TAG: 'ios-47574775587'
+    steps:
+      - name: Promote existing IPA, verify published bytes, then remove older IPA artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$SOURCE_ARTIFACT" > source.json
+          jq -e --arg name "$ARTIFACT_NAME" --argjson run "$SOURCE_RUN" '.expired == false and .name == $name and .workflow_run.id == $run' source.json >/dev/null
+          cutoff=$(jq -r '.created_at' source.json)
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name "$ARTIFACT_NAME" --dir input
+          mapfile -d '' ipas < <(find input -type f -iname '*.ipa' -print0)
+          [[ ${#ipas[@]} -eq 1 ]]
+          cp "${ipas[0]}" "$IPA_NAME"
+          python3 -c 'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); assert any(p.startswith("Payload/") and p.endswith(".app/Info.plist") for p in z.namelist()); assert z.testzip() is None' "$IPA_NAME"
+          sha256sum "$IPA_NAME"
+          if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" "$IPA_NAME" --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" --title "Latest iOS build" --notes "Promoted without recompilation from Actions run $SOURCE_RUN. IPA for sideloading." --draft
+          fi
+          mkdir -p verify
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$IPA_NAME" --dir verify
+          cmp "$IPA_NAME" "verify/$IPA_NAME"
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,assets | jq -e --arg name "$IPA_NAME" '.isDraft == false and any(.assets[]; .name == $name)' >/dev/null
+          # Snapshot only older IPA artifacts; never remove current, newer, or unrelated platform builds.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" --jq '.artifacts[]' | jq -s --arg cutoff "$cutoff" --argjson keep "$SOURCE_ARTIFACT" '[.[] | select(.id != $keep and .created_at < $cutoff and (.name | test("ipa"; "i"))) | .id]' > remove.json
+          while read -r id; do
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"
+          done < <(jq -r '.[]' remove.json)
